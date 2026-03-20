@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual environment
+.venv/
+
+# Environment & secrets
+.env
+
+# Generated output
+runs/
+final_plan.md
+
+# RAG data
+data/
+
+# Workspace
+workspace.json
+projects/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# OMC / Claude Code
+.omc/
+.agents/
+.spec-workflow/
+.claude/
+skills-lock.json
+
+# Tool configs
+.serena/
+run_test.bat

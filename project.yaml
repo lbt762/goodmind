@@ -1,0 +1,21 @@
+# ============================================================
+# project.yaml — Multi-Agent Research Pipeline Configuration
+# ============================================================
+# Domain-specific config: topic, constraints, role prompts,
+# specs, and search settings. Regenerate with configure.py.
+#
+# Other config files:
+#   .env          — API keys, model IDs, endpoints
+#   src/roles.py  — which model handles which role
+#   prompts.yaml  — prompt templates (infrastructure)
+# ============================================================
+
+# Run `python configure.py` to generate configuration.
+topic: ""
+constraints: ""
+query_guidance: ""
+default_direction: ""
+directions: {}
+roles: {}
+specs: {}
+search: {}

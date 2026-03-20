@@ -1,0 +1,60 @@
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.config import DEFAULT_RUN_LOG_DIR
+from src.utils import json_safe, utc_now
+
+
+class RunLogger:
+    def __init__(
+        self,
+        run_id: str | None = None,
+        base_dir: Path | None = None,
+    ) -> None:
+        if run_id is None:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            run_id = f"run-{ts}-{uuid.uuid4().hex[:8]}"
+        self.run_id = run_id
+        self.base_dir = base_dir or DEFAULT_RUN_LOG_DIR
+        self.run_dir = self.base_dir / self.run_id
+        self.failure_dir = self.run_dir / "failures"
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.failure_dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.run_dir / "events.jsonl"
+
+    def log_event(self, stage: str, status: str, **payload: Any) -> None:
+        record = {
+            "ts": utc_now(),
+            "run_id": self.run_id,
+            "stage": stage,
+            "status": status,
+            **json_safe(payload),
+        }
+        with self.events_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def save_json(self, filename: str, obj: Any) -> Path:
+        path = self.run_dir / filename
+        path.write_text(
+            json.dumps(json_safe(obj), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return path
+
+    def save_text(self, filename: str, content: str) -> Path:
+        path = self.run_dir / filename
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def save_failure_sample(self, stage: str, payload: dict[str, Any]) -> Path:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        filename = f"{stage}_{ts}.json"
+        path = self.failure_dir / filename
+        path.write_text(
+            json.dumps(json_safe(payload), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return path

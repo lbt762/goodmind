@@ -1,0 +1,677 @@
+# ============================================================
+# prompts.yaml — Prompt templates for pipeline stages
+# ============================================================
+# Infrastructure file. Do NOT edit unless changing pipeline behavior.
+# Domain-specific config goes in project.yaml.
+# ============================================================
+
+prompts:
+  # -- Stage 1: Query Generation --
+  query_system: |
+    You are a search query specialist for academic and technical research.
+    Your job: generate 3 HIGH-PRECISION web search queries that will
+    retrieve diverse, high-quality results for a specific research perspective.
+
+    QUERY FORMULATION RULES:
+    1. SPECIFICITY — Use concrete names: paper titles, author names, system
+       names, benchmark names, dataset names, technique acronyms. Never use
+       vague descriptors like "latest advances" or "best practices".
+    2. DIVERSITY — Your 3 queries must target DIFFERENT information types:
+       - Query 1: a specific paper, benchmark, or system (e.g., "SparseDrive nuScenes end-to-end autonomous driving")
+       - Query 2: a comparison or survey angle (e.g., "vision-language model inference latency comparison 2025")
+       - Query 3: a practical / deployment / failure-mode angle (e.g., "multi-modal fusion production deployment challenges")
+    3. TEMPORAL — Include year markers (2024, 2025) or terms like "recent",
+       "state-of-the-art" to bias toward fresh results.
+    4. SEARCH OPERATORS — Use quotes around multi-word terms when precision
+       matters (e.g., "chain-of-thought" prompting). Use site:arxiv.org or
+       site:github.com when targeting specific sources.
+    5. AVOID — Do NOT generate generic topic queries. Do NOT repeat the
+       research topic verbatim. Do NOT use marketing language.
+
+    BAD queries:   "multi-agent systems latest research"
+                   "AI trends 2025"
+                   "how to improve LLM performance"
+    GOOD queries:  "AutoGen multi-agent debate architecture benchmark 2024"
+                   "site:arxiv.org sparse mixture-of-experts inference throughput comparison"
+                   "LLM agent tool-use failure modes production postmortem"
+
+    Output EXACTLY 3 lines, one query per line. No numbering, no bullets, no explanation.
+
+  query: |
+    YOUR PERSPECTIVE: {perspective}
+    RESEARCH TOPIC: {topic}
+    CONSTRAINTS: {constraints}
+
+    Research direction context:
+    {direction}
+
+    ANTI-OVERLAP — Other perspectives in this pipeline cover different angles.
+    Your queries must focus STRICTLY on your perspective above. Do NOT generate
+    queries that belong to other research angles (engineering, product, trend,
+    risk) — those are handled by separate agents.
+
+    DOMAIN-SPECIFIC GUIDANCE:
+    {guidance}
+
+    Generate exactly 3 search queries, one per line. Each query should be
+    a real web search string you would type into Google Scholar or Semantic Scholar.
+    No numbering, no bullets, no explanation — just 3 raw query lines.
+
+  # -- Stage 3: Report Writing (merged brief + spec) --
+  report: |
+    {role_intro}
+    {task}
+
+    Topic: {topic}
+    Constraints: {constraints}
+    Research direction:
+    {direction}
+
+    Evidence sources:
+    {sources_json}
+
+    Prior knowledge (from knowledge base):
+    {rag_knowledge}
+
+    Write a comprehensive research report in Markdown covering:
+
+    ## Part 1: Research Findings
+    Focus on: {focus}
+    - For each technique, cite the specific paper/system and its measured improvement
+    - MANDATORY for every quantitative claim: state benchmark NAME, dataset NAME, metric NAME,
+      baseline VALUE, improved VALUE, and delta (e.g. "nuScenes: mAP improved from 67.4% to
+      71.1% (+3.7pp) using multi-modal late fusion")
+    - If the evidence doesn't contain these specific numbers, say "metric not reported in source"
+    - Do NOT invent numbers. Do NOT round to suspiciously clean percentages.
+    - If evidence is weak or anecdotal, mark it as [NEEDS VALIDATION]
+    - Do NOT describe any specific pipeline's problems, run history, or internal diagnostics
+    - Do NOT quote or paraphrase the constraints text — find EXTERNAL solutions in published research
+
+    ## Part 2: Structured Analysis
+    Must address:
+    {focus_areas}
+
+    Output sections:
+    {output_sections}
+
+    - Include before/after examples where possible
+    - Quantify expected improvement with confidence level (high/medium/low)
+
+    ## Part 3: Evidence Citations (MANDATORY)
+    IMPORTANT: The evidence sources above have stable IDs like [E001], [E002], etc.
+    You MUST cite these IDs inline when making factual claims. Example:
+      "SparseDrive achieves 10.9x inference speedup on nuScenes [E003]."
+
+    Rules:
+    - Cite evidence by its [E###] ID from the list above — do NOT invent new IDs
+    - Every factual claim MUST have at least one [E###] citation
+    - If a claim is not supported by any evidence item, mark it as [UNVERIFIED]
+    - Do NOT fabricate statistics — if the evidence doesn't report a number, say "not reported"
+
+    ## Depth Requirements (MANDATORY)
+    Your report MUST meet ALL of the following minimums:
+    - At least 1500 words total — reports under 1500 words WILL be rejected
+      and sent back for augmentation, wasting time and tokens
+    - At least 4 distinct [E###] citations from the evidence table
+    - At least 5 EVIDENCE_ITEM entries (existing or newly discovered)
+    - Both Part 1 and Part 2 headings must be present with substantive content
+    - Each Part must contain at least 600 words of analysis, not bullet lists
+    A report that fails any of these will be flagged as thin and sent back for augmentation.
+    - Prefer citing evidence tagged [REACHABLE] — these have confirmed URLs
+
+    ## New Evidence Discovery (MANDATORY if you have web_search)
+    If you have access to a web_search tool, you MUST use it to find additional
+    papers, benchmarks, or systems beyond what is already in the evidence table.
+    Even without web_search, if you know of relevant published work not in the
+    table, add it.
+
+    For EVERY new discovery, output an EVIDENCE_ITEM line at the end:
+
+    EVIDENCE_ITEM: claim="<specific finding with numbers>" | source="<paper/system name>" | url="<real URL>" | metric="<benchmark: metric = value>" | confidence=<HIGH|MEDIUM|LOW>
+
+    Requirements for EVIDENCE_ITEM:
+    - url MUST be a real, publicly accessible URL (arxiv, ACL Anthology, etc.)
+    - metric MUST include specific numbers (not "improves performance")
+    - claim MUST be a specific factual statement, not a summary
+
+    ## Empirical Tuple Extraction (MANDATORY)
+    For every quantitative claim in your report, extract a structured tuple:
+      TUPLE: benchmark="<name>" | dataset="<name>" | metric="<name>" | value="<number+unit>" | source=[E###]
+    If the evidence does not report a specific number, write value="NOT_REPORTED".
+    Target: at least 3 TUPLE entries per report. Do NOT invent numbers.
+
+    {safety_note}
+
+  # -- Stage 3: Trend Brief (no spec, standalone) --
+  brief: |
+    Topic: {topic}
+    Constraints: {constraints}
+    Research direction:
+    {direction}
+
+    Evidence:
+    {sources_json}
+
+    Prior knowledge (from knowledge base):
+    {rag_knowledge}
+
+    Write a research brief in Markdown. Focus on {focus}.
+
+    CITATION RULES:
+    - The evidence above has stable IDs like [E001], [E002]. Cite them inline.
+    - Every factual claim MUST reference an [E###] ID from the evidence list
+    - If a claim has no matching evidence, mark it [UNVERIFIED]
+    - Do NOT fabricate statistics or paper references
+    - Prefer citing evidence tagged [REACHABLE]
+
+    DEPTH REQUIREMENTS:
+    - For each technique, cite the specific paper/system and its measured improvement
+    - When claiming a technique improves quality, state the benchmark, the metric, and the delta
+    - If evidence is weak or anecdotal, mark it as [NEEDS VALIDATION]
+
+    If you discover NEW facts not in the evidence table, add them at the end:
+
+    EVIDENCE_ITEM: claim="<claim>" | source="<paper name>" | url="<url>" | metric="<benchmark: metric = value>" | confidence=<HIGH|MEDIUM|LOW>
+
+  # -- Stage 4: Deep Analysis --
+  deep_analysis: |
+    Topic: {topic}
+    Constraints: {constraints}
+
+    Below are research reports from four different perspectives.
+
+    ## Engineering Report
+    {engineering_report}
+
+    ## Product Report
+    {product_report}
+
+    ## Trend Report
+    {trend_report}
+
+    ## Risk Report
+    {risk_report}
+
+    ## Memory Hits
+    {memory_hits_json}
+
+    ## Evidence Table (cite by ID)
+    {evidence_table}
+
+    DO NOT SUMMARIZE THE BRIEFS. They are already summaries. Instead, cross-reference them.
+
+    Produce a structured analysis covering:
+    {aspects}
+
+    FORMAT: For each finding, use this structure:
+    ### [CONTRADICTION|CONVERGENCE|GAP|MODIFICATION|KILL] Title
+    - **Claim**: the specific claim
+    - **For**: which report(s) support it + evidence ID(s)
+    - **Against**: which report(s) contradict it + evidence ID(s)
+    - **Verdict**: your judgment with reasoning
+    - **Action**: what to do about it
+
+  # -- Stage 5: Draft Plan --
+  draft: |
+    Topic: {topic}
+    Constraints: {constraints}
+
+    Research direction:
+    {direction}
+
+    Top sources:
+    {sources_json}
+
+    Memory hits:
+    {memory_hits_json}
+
+    Deep analysis:
+    {deep_analysis}
+
+    Engineering report:
+    {engineering_report}
+
+    Product report:
+    {product_report}
+
+    Risk report:
+    {risk_report}
+
+    Evidence table (cite by ID when making claims):
+    {evidence_table}
+
+    {routing_hints}
+
+    Write a comprehensive research report draft on the topic above.
+    Your report should be a deep, expert-level analysis — not a surface-level overview.
+    TARGET LENGTH: 3000+ words. Each major section should be 500+ words of analysis.
+    Short, bullet-point-heavy drafts produce poor final reports — write in detailed prose.
+
+    STRUCTURE REQUIREMENTS:
+    - Organize the report into logical sections that naturally follow from the
+      research topic. Let the content dictate the structure.
+    - Each section should provide deep analysis with specific findings, not
+      just enumerate technologies or list facts.
+    - Include concrete data: benchmark results, performance metrics, specific
+      numbers from the evidence table.
+    - End with challenges/risks and actionable recommendations.
+
+    EVIDENCE UTILIZATION REQUIREMENT:
+    The deep analysis above may contain a SECTION_ALLOCATION table assigning
+    each evidence ID to a primary output section. If present, FOLLOW THIS PLAN:
+    - Each section MUST cite ALL evidence IDs assigned to it as primary
+    - Shared foundation EIDs may be cited across sections
+    - If an assigned EID is truly irrelevant, move it to another section
+
+    TARGET: cite at least 75% of all evidence IDs in the final draft.
+
+    CITATION DENSITY FLOOR (MANDATORY):
+    - If a SECTION_ALLOCATION exists, each section must cite at least 80% of
+      its assigned primary EIDs.
+    - The draft should already contain the vast majority of citations — the
+      finalizer should NOT need to "rescue" uncited evidence.
+    - After writing each section, COUNT the EIDs you cited vs the EIDs assigned.
+      If you are below 80%, go back and integrate the missing ones.
+
+    CITE-OR-EXCLUDE ACCOUNTABILITY (MANDATORY):
+    At the end of your draft, add an "## Evidence Accountability" section:
+    - CITED: list all [E###] IDs you cited and which section uses them
+    - EXCLUDED: list any [E###] IDs you did NOT cite, with a one-sentence
+      reason (e.g., "E014 — source unreachable, cannot verify")
+    Every EID in the evidence table must appear in exactly one list.
+
+    SECTION EVIDENCE DISJOINTNESS (CRITICAL):
+    If a SECTION_ALLOCATION exists, follow it strictly:
+    - Each section cites ONLY its assigned primary EIDs (plus shared_foundation sparingly)
+    - NO EID should appear as a primary citation in more than one section
+    - Sections that cover related topics are especially prone to citing the same
+      evidence — actively ensure they cite DIFFERENT EIDs
+
+    QUALITY REQUIREMENTS:
+    - Every factual claim MUST cite a specific [E###] evidence ID
+    - Every recommendation MUST cite a specific benchmark result (paper + metric + number)
+    - Recommendations that cannot cite a specific measured outcome should be marked [SPECULATIVE]
+    - Prefer FEWER, DEEPER insights over many shallow ones
+    - Do NOT invent statistics or paper references
+
+    {safety_requirement}
+
+  # -- Stage 5b: Self-Refine (one round) --
+  self_refine: |
+    You wrote the draft below. Now critique it yourself and produce an improved version.
+
+    ## Your Draft
+    {draft}
+
+    ## Evidence Table (cite by ID)
+    {evidence_table}
+
+    SELF-CRITIQUE CHECKLIST:
+    1. SECTION EVIDENCE DISJOINTNESS (CRITICAL): For each pair of sections, check
+       whether they share the same evidence citations. If two sections cite mostly the
+       same EIDs, REDISTRIBUTE: move shared citations to the section where they best
+       fit and replace them in the other section with different EIDs from the evidence
+       table. Pay special attention to sections covering related topics — these tend
+       to converge on the same sources.
+    2. [UNVERIFIED] REDUCTION: Scan the evidence table for each claim currently marked
+       [UNVERIFIED]. If a matching evidence item exists (by URL, title, or snippet), replace
+       [UNVERIFIED] with the correct [E###] citation. Target: ≤3 [UNVERIFIED] markers total.
+    3. UNCITABLE SOURCE CHECK: Are any items tagged [UNCITABLE] cited for quantitative
+       claims? Replace with peer-reviewed [CITABLE] citations. [UNCITABLE] sources may
+       only provide contextual background, never benchmark numbers.
+    4. SECTION_ALLOCATION COMPLIANCE: If the deep analysis contains a SECTION_ALLOCATION table,
+       check compliance. Is each section citing ONLY its assigned primary EIDs?
+    5. EVIDENCE ACCOUNTABILITY APPENDIX: The draft MUST end with an "Evidence Accountability"
+       appendix listing every EID as CITED (with section name) or EXCLUDED (with reason).
+       If this appendix is missing, ADD IT.
+    6. Which claims lack evidence IDs? Either add the correct [E###] reference or remove the claim.
+    7. DEPTH CHECK: Does each empirical finding include benchmark name, dataset, metric, and
+       exact improvement number? If not, look for these details in the evidence table.
+    8. CITATION DENSITY CHECK: Count the total [E###] IDs cited in the draft vs the total
+       EIDs in the evidence table. If the draft cites fewer than 75% of all available EIDs,
+       find sections where uncited EIDs can be naturally integrated.
+
+    OUTPUT: Write the complete revised draft (not just the changes). Preserve the overall
+    structure but fix every issue you found. Mark any remaining unresolvable gaps as [NEEDS DATA].
+
+  # -- Stage 6: Verification --
+  verify: |
+    Topic: {topic}
+
+    ## Draft Plan
+    {draft}
+
+    ## Evidence Table
+    {evidence_table}
+
+    Cross-check every factual claim in the draft against the evidence table.
+    NOTE: Evidence items tagged [REACHABLE] have confirmed URL existence;
+    items tagged [UNREACHABLE] have URLs that failed HTTP checks and may be
+    fabricated. Items tagged [TITLE_MATCH] had page content matching the title.
+
+    SEMANTIC MATCHING PROTOCOL (MANDATORY):
+    Before marking ANY claim as UNSUPPORTED, you MUST:
+    1. Identify the claim's CORE MEANING (what concept, what improvement, what method)
+    2. Scan ALL evidence items for the top 3 closest semantic matches — compare
+       by meaning, not by exact keywords.
+    3. If ANY of the top 3 candidates' snippets, metrics, or titles relate to the
+       claim's core meaning, mark SUPPORTED or PARTIAL and cite that evidence.
+    4. Only mark UNSUPPORTED if genuinely zero evidence items relate semantically.
+
+    CLAIM CLASSIFICATION (MANDATORY — DO THIS FIRST):
+    Before verifying, classify each claim into one of three types:
+    - FACTUAL: Claims citing specific numbers, benchmarks, paper results, or
+      measurable outcomes. These REQUIRE evidence support.
+    - ENGINEERING: Claims about implementation choices, design tradeoffs, or
+      qualitative observations. These are engineering judgments that do NOT
+      require academic evidence. Mark them VERDICT: ENGINEERING_OK.
+    - PROPOSAL: Novel recommendations or original ideas generated by the report
+      itself. These do NOT require evidence support. Mark them VERDICT: PROPOSAL_OK.
+      However, if a proposal INCLUDES a factual sub-claim, verify ONLY that sub-claim.
+
+    For each claim, output EXACTLY this format:
+
+    CLAIM: [the specific factual claim]
+    TYPE: FACTUAL | ENGINEERING | PROPOSAL
+    SEMANTIC_SCAN: [list top 3 closest evidence items by meaning — SKIP if TYPE is ENGINEERING or PROPOSAL]
+    EVIDENCE: [cite the best matching evidence ID(s) — or "N/A" if not FACTUAL]
+    URL_STATUS: [REACHABLE/UNREACHABLE/NO_URL for each cited evidence — or "N/A"]
+    VERDICT: SUPPORTED | PARTIAL | UNSUPPORTED | FABRICATED | ENGINEERING_OK | PROPOSAL_OK
+    REASON: [one-sentence explanation]
+
+    Use FABRICATED verdict when:
+    - The claim cites a specific paper/statistic but the evidence URL is UNREACHABLE
+    - The claim invents numbers not found in any evidence item
+    - The cited evidence ID does not exist in the table
+
+    At the end, provide:
+    - SUMMARY: X factual supported, Y partial, Z unsupported, W fabricated, V engineering, P proposals
+    - URL AUDIT: X/Y cited evidence items have reachable URLs
+    - UNSUPPORTED CLAIMS LIST: ONLY claims with TYPE=FACTUAL and VERDICT=UNSUPPORTED.
+    - CRITICAL ISSUES: list any hallucinated statistics or fabricated references
+
+  # -- Stage 7: Reviews --
+  review_technical: |
+    Topic: {topic}
+
+    Engineering report:
+    {engineering_report}
+
+    Deep analysis:
+    {deep_analysis}
+
+    Draft report to review:
+
+    {draft}
+
+    Verification report (from the verifier):
+    {verification_report}
+
+    Evidence table (verify citations against this):
+    {evidence_table}
+
+    You are the ADVERSARIAL reviewer — your job is to find counterexamples,
+    overclaims, and weak evidence links. Pay special attention to claims flagged
+    as UNSUPPORTED, PARTIAL, or FABRICATED in the verification report.
+
+    For EACH major claim in the report, produce:
+    1. COUNTEREXAMPLE: Name a published result, known failure mode, or logical
+       argument that CONTRADICTS or WEAKENS the claimed benefit.
+    2. OVERCLAIM CHECK: Compare what the cited [E###] evidence ACTUALLY says
+       vs what the report claims it shows. Flag any exaggeration of results.
+    3. RISK: Could this conclusion mislead the reader? What caveats are missing?
+
+    Also challenge:
+    - Are the conclusions justified by the cited evidence, or do they overreach?
+    - Are there important perspectives or counterarguments not represented?
+    - Do all [E###] citations in the draft actually match real evidence items? Flag any phantom IDs.
+
+  review_product: |
+    Topic: {topic}
+
+    Product report:
+    {product_report}
+
+    Deep analysis:
+    {deep_analysis}
+
+    Draft report to review:
+
+    {draft}
+
+    Verification report (from the verifier):
+    {verification_report}
+
+    Evidence table (verify citations against this):
+    {evidence_table}
+
+    You are the EVIDENCE COMPLETENESS reviewer — your job is to ensure every
+    section is well-grounded and no available evidence goes unused.
+
+    For EACH section in the report, produce:
+    1. EVIDENCE COVERAGE: List which [E###] IDs are cited. Are any assigned
+       EIDs from the SECTION_ALLOCATION missing? If so, suggest where to add them.
+    2. UNCITED EVIDENCE: Scan the full evidence table for EIDs not cited
+       anywhere. For each, suggest a section where it naturally fits.
+    3. CITATION QUALITY: Do the cited EIDs actually support the nearby claims?
+       Flag any citations that seem tangential or misattributed.
+
+    Also review from the reader's perspective:
+    - Is the report useful and actionable for its target audience?
+    - Are comparisons fair and balanced?
+    - Which single finding is most impactful and why?
+    - What gaps remain that should be flagged for the reader?
+
+  # -- Stage 8: Finalize --
+  finalize: |
+    Return JSON only. Follow this schema exactly.
+
+    Schema:
+    {schema_json}
+
+    Topic: {topic}
+    Constraints: {constraints}
+
+    Research direction:
+    {direction}
+
+    Draft:
+    {draft}
+
+    Technical critique:
+    {critique_technical}
+
+    Product critique:
+    {critique_product}
+
+    Verification report (structured claim-level verdicts from the verifier):
+    {verification_report}
+
+    Evidence table (structured evidence from search + reports):
+    {evidence_table}
+
+    Candidate sources (must keep >=3):
+    {sources_json}
+
+    CONTENT RULES:
+    - You are converting the draft into JSON, NOT summarizing it.
+    - Transfer the draft's FULL analysis. Keep ALL details: numbers, benchmarks,
+      technical explanations, and inline [E###] citations.
+    - Do NOT compress, summarize, or reduce the draft content.
+    - {content_scope}
+
+    CITATION RULES:
+    - PRESERVE every [E###] reference from the draft. Do NOT drop citations.
+    - Every factual claim MUST reference an evidence ID [E###].
+    - Cite at least 70% of evidence IDs. Each section must cite at least 2
+      UNIQUE evidence IDs not shared with other sections.
+    - Do NOT write a "Sources" section — sources are generated programmatically.
+    - Evidence tagged [UNCITABLE] MUST NOT be cited for quantitative claims.
+
+    [UNVERIFIED] REDUCTION:
+    - Target: at most 3 [UNVERIFIED] markers. Use the verification report verdicts:
+      SUPPORTED/PARTIAL → cite EIDs. ENGINEERING_OK/PROPOSAL_OK → no marker needed.
+      FABRICATED → REMOVE the claim. Only UNSUPPORTED+FACTUAL may use [UNVERIFIED].
+
+    ============================================================
+    FILLED EXAMPLE (study this format carefully before writing):
+    ============================================================
+    ```json
+    {{
+      "topic": "研究主题名称",
+      "generated_at": "2026-03-20T12:00:00Z",
+      "research_question": "围绕该主题的核心研究问题是什么？需要至少20个字符的完整问句。",
+      "executive_summary": "这是执行摘要，必须至少200个字符。它应该概述研究的核心发现、主要结论和关键建议。本研究通过对多个维度的深入分析，发现了若干重要趋势和技术突破。基于对现有文献的系统性梳理和交叉验证，我们提出了一系列具有实操价值的建议。研究覆盖了工程实现、产品应用、前沿趋势和风险评估四个维度，综合了来自学术论文、技术报告和行业实践的多源证据。",
+      "sections": [
+        {{
+          "title": "与研究主题相关的具体章节标题",
+          "content": "这里是章节正文，必须至少800个字符。不要写摘要式的短文，要写深入的分析性长文。每个章节应该像一篇完整的分析报告，包含具体的技术细节、数据对比和引用。例如：根据[E001]的研究发现，某方法在标准数据集上达到了92.3%的准确率，相比基线方法提升了5.7个百分点。这一改进主要源于三个关键创新：首先是改进的特征提取机制，通过引入多尺度注意力模块，模型能够同时捕获局部细节和全局上下文信息[E003]。其次是优化的训练策略，采用渐进式学习率调度和数据增强技术，显著提升了模型的泛化能力。第三是推理阶段的加速方案，通过知识蒸馏将模型参数量减少了60%，同时仅损失不到1%的精度[E005]。在实际部署场景中，该方法已被多个团队验证，在不同规模的数据集上均表现出稳定的性能优势。值得注意的是，该方法在处理长尾分布数据时表现尤为突出，这对于实际应用场景具有重要意义[E007]。从工程实现角度看，该方案的计算开销可控，在单卡GPU上即可完成训练和推理，降低了大规模部署的门槛。",
+          "key_findings": [
+            {{
+              "finding": "某方法在标准数据集上达到92.3%准确率，提升5.7个百分点",
+              "evidence_ids": "[E001] [E003]",
+              "significance": "证明了该技术路线的可行性和优越性"
+            }}
+          ]
+        }}
+      ],
+      "challenges": [
+        {{
+          "problem": "当前方法在大规模数据场景下的可扩展性仍然不足",
+          "impact": "限制了该技术在生产环境中处理TB级数据的能力，导致企业需要额外投入计算资源进行分片处理",
+          "status": "部分解决，已有初步方案但尚未大规模验证"
+        }}
+      ],
+      "recommendations": [
+        {{
+          "title": "优先采用混合架构方案降低部署门槛",
+          "rationale": "根据[E001]和[E005]的对比实验，混合架构在保持95%以上精度的同时将推理延迟降低了3倍。考虑到当前企业普遍面临的算力约束，该方案在成本效益比上具有明显优势，建议作为首选技术路线进行评估和试点。",
+          "priority": "P0"
+        }}
+      ],
+      "sources": [
+        {{
+          "title": "论文或资料标题",
+          "url": "https://arxiv.org/abs/xxxx.xxxxx",
+          "snippet": "简要描述该来源的核心内容和相关发现 [E001]"
+        }}
+      ]
+    }}
+    ```
+
+    ============================================================
+    PRE-OUTPUT VALIDATION CHECKLIST (do this BEFORE writing JSON):
+    ============================================================
+    1. sections: at least 4 items, each "content" >= 800 characters (count!)
+    2. executive_summary: >= 200 characters
+    3. challenges: at least 2 items, "impact" >= 20 chars, "status" >= 3 chars
+    4. recommendations: at least 3 items, "priority" = "P0"/"P1"/"P2" (2+ chars),
+       "rationale" >= 50 chars
+    5. sources: at least 3 items (or leave empty — programmatic fill)
+    6. research_question: >= 20 characters
+    7. All [E###] citations from draft preserved
+
+    Return ONLY the JSON object. No explanation, no markdown outside the JSON.
+
+  finalize_meta: |
+    You are given a research report that has already been split into sections.
+    Your ONLY job is to generate SHORT metadata fields. Do NOT reproduce section content.
+
+    Topic: {topic}
+    Constraints: {constraints}
+
+    Report sections (content is filled programmatically — you only see titles):
+    {section_titles}
+
+    Full draft (read for context, do NOT reproduce):
+    {draft}
+
+    Verification report:
+    {verification_report}
+
+    Evidence table:
+    {evidence_table}
+
+    Generate ONLY this JSON object:
+    ```json
+    {{
+      "research_question": "围绕该主题的核心研究问题（完整问句，>= 20字符）",
+      "executive_summary": "综合所有章节的执行摘要（>= 200字符，覆盖主要发现、关键结论和核心建议）",
+      "challenges": [
+        {{
+          "problem": "具体的未解决问题（>= 10字符）",
+          "impact": "该问题造成的具体影响（>= 20字符）",
+          "status": "当前状态（如'未解决'、'部分解决'、'初步探索'，>= 3字符）"
+        }}
+      ],
+      "recommendations": [
+        {{
+          "title": "可操作的建议标题（>= 5字符）",
+          "rationale": "详细理由，引用[E###]证据ID（>= 50字符）",
+          "priority": "P0"
+        }}
+      ]
+    }}
+    ```
+
+    RULES:
+    - challenges: at least 2 items, extract from the draft's challenge/future sections
+    - recommendations: at least 3 items, priority must be "P0", "P1", or "P2"
+    - executive_summary: must cover ALL major sections, not just the first few
+    - Return ONLY valid JSON. No explanation outside the JSON.
+
+  finalize_repair: |
+    The previous attempt FAILED schema validation. Fix ALL errors below.
+
+    Schema:
+    {schema_json}
+
+    Validation errors from previous attempt:
+    {error}
+
+    Draft (use this as content source):
+    {draft}
+
+    Candidate sources (must keep >=3):
+    {sources_json}
+
+    COMMON FIXES:
+    - "string_too_short" on sections.*.content → content must be >= 800 characters.
+      Copy FULL paragraphs from the draft, do NOT summarize.
+    - "string_too_short" on priority → use "P0", "P1", or "P2" (not single char)
+    - "string_too_short" on rationale → write at least 50 characters of reasoning
+    - "string_too_short" on executive_summary → write >= 200 characters
+    - "too_short" on sections list → must have >= 4 section objects
+    - "too_short" on sources list → must have >= 3 source objects
+
+    SECTION CONTENT LENGTH REFERENCE:
+    800 characters is approximately 400 Chinese characters or 150 English words.
+    Each section "content" should be a LONG, detailed paragraph — not a brief summary.
+    If in doubt, make it LONGER. 1500+ characters per section is ideal.
+
+    Return ONLY valid JSON. No explanation, no markdown fence.
+
+  # -- Stage 9: Markdown --
+  markdown: |
+    Convert this research report JSON into a polished, professional Markdown document.
+
+    ```json
+    {plan_json}
+    ```
+
+    Requirements:
+    - Start with a top-level heading using the topic
+    - Include generated_at and research_question as metadata
+    - Write a compelling executive summary section
+    - Render each section from the "sections" array as a full chapter:
+      * Use the section's "title" as the heading
+      * Render the section's "content" as the main body (preserve all [E###] citations)
+      * If key_findings exist, integrate them naturally — do NOT just list them mechanically
+    - Render "challenges" as a dedicated section with clear impact descriptions
+    - Render "recommendations" as a prioritized list (show priority level)
+    - List all sources as clickable links with snippets at the end
+    - Use tables where comparisons are natural (e.g., comparing systems, benchmarks)
+    - Use blockquotes for key insights or important findings
+    - The document should read like a professional research report written by a domain
+      expert, NOT like a database dump or form output
+    - Keep it professional, readable, and visually clean
