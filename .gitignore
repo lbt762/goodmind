@@ -40,3 +40,6 @@ skills-lock.json
 # Tool configs
 .serena/
 run_test.bat
+
+# LangGraph
+.langgraph_api/

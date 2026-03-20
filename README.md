@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Multi-Agent Research Planner
 
 基于 LangGraph 的多模型协作研究管线。编排 GPT、Gemini、Claude、Grok 四个 LLM，经过查询、搜索、验证、报告、分析、规划、评审等阶段，生成 schema 校验的结构化研究报告。支持 CLI 和 HTTP API（FastAPI）两种运行模式。
