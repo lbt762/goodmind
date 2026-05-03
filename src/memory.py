@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_lock = threading.Lock()
 
 
 def _resolve_data_dir() -> Path:
@@ -131,6 +134,23 @@ class ChromaMemory:
     def count(self) -> int:
         return self._collection.count()
 
+    def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
+        """Fetch specific items by ID. Returns list of {id, text, metadata}."""
+        if not ids:
+            return []
+        try:
+            result = self._collection.get(ids=ids, include=["documents", "metadatas"])
+            items = []
+            for i, doc_id in enumerate(result["ids"]):
+                items.append({
+                    "id": doc_id,
+                    "text": result["documents"][i],
+                    "metadata": result["metadatas"][i] if result["metadatas"] else {},
+                })
+            return items
+        except Exception:
+            return []
+
     def delete(self, ids: list[str]) -> None:
         if ids:
             self._collection.delete(ids=ids)
@@ -149,14 +169,18 @@ _user_memory: ChromaMemory | None = None
 def _get_pipeline_memory() -> ChromaMemory:
     global _pipeline_memory
     if _pipeline_memory is None:
-        _pipeline_memory = ChromaMemory("pipeline")
+        with _lock:
+            if _pipeline_memory is None:
+                _pipeline_memory = ChromaMemory("pipeline")
     return _pipeline_memory
 
 
 def _get_user_memory() -> ChromaMemory:
     global _user_memory
     if _user_memory is None:
-        _user_memory = ChromaMemory("user")
+        with _lock:
+            if _user_memory is None:
+                _user_memory = ChromaMemory("user")
     return _user_memory
 
 
@@ -183,13 +207,15 @@ def _get_reranker():
     """Lazy-load cross-encoder reranker for RAG results."""
     global _reranker
     if _reranker is None:
-        try:
-            from sentence_transformers import CrossEncoder
-            _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-            logger.info("Loaded reranker: cross-encoder/ms-marco-MiniLM-L-6-v2")
-        except Exception as e:
-            logger.warning("Reranker unavailable: %s", e)
-            _reranker = False  # sentinel: tried and failed
+        with _lock:
+            if _reranker is None:
+                try:
+                    from sentence_transformers import CrossEncoder
+                    _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+                    logger.info("Loaded reranker: cross-encoder/ms-marco-MiniLM-L-6-v2")
+                except Exception as e:
+                    logger.warning("Reranker unavailable: %s", e)
+                    _reranker = False  # sentinel: tried and failed
     return _reranker if _reranker is not False else None
 
 
@@ -228,39 +254,62 @@ async def memory_query_enhanced(
     top_k: int = 5,
     scope: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Enhanced RAG query: expand query → multi-query retrieve → rerank → compress.
+    """Enhanced RAG query with HyDE + expansion + context window + rerank + compress.
 
-    Uses GPT to expand the query into multiple variants, retrieves from each,
-    deduplicates and reranks, then compresses results into a focused brief.
-    Falls back to basic memory_query on any error.
+    Pipeline:
+    1. HyDE: generate pseudo-answer, use its embedding for one retrieval pass
+    2. Query expansion: 3 reformulations, each retrieves separately
+    3. Merge + dedup all results
+    4. Context window: for each hit, also fetch adjacent chunks (if stored with order)
+    5. Rerank with cross-encoder
+    6. Compress into focused brief
+
+    Falls back to basic memory_query on import/runtime errors.
     """
     try:
-        from src.rag_enhance import expand_query, compress_rag_hits
+        from src.rag_enhance import compress_rag_hits, expand_query, generate_hyde_document
     except ImportError:
         return memory_query(query, top_k, scope)
 
-    # Step 1: Expand query into variants
-    try:
-        queries = await expand_query(query)
-    except Exception:
-        queries = [query]
+    import asyncio
 
-    # Step 2: Retrieve for each expanded query, merge and dedup
     seen_ids: set[str] = set()
     all_hits: list[dict[str, Any]] = []
     fetch_k = top_k * 2
-    for q in queries:
-        hits = memory_query(q, fetch_k, scope)
+
+    def _collect(hits: list[dict[str, Any]]) -> None:
         for h in hits:
             hid = h.get("id", "")
             if hid not in seen_ids:
                 seen_ids.add(hid)
                 all_hits.append(h)
 
-    if not all_hits:
-        return []
+    # Step 1: HyDE + query expansion in PARALLEL (2 LLM calls → 1 round trip)
+    hyde_doc = query
+    queries = [query]
+    try:
+        hyde_task = generate_hyde_document(query)
+        expand_task = expand_query(query)
+        hyde_doc, queries = await asyncio.gather(hyde_task, expand_task)
+    except Exception:
+        pass  # both are best-effort
 
-    # Step 3: Rerank all merged results against original query
+    # Step 2: Retrieve using HyDE doc + expanded queries
+    _collect(memory_query(hyde_doc, fetch_k, scope))
+    for q in queries:
+        _collect(memory_query(q, fetch_k, scope))
+
+    if not all_hits:
+        # Fallback: try basic query without HyDE/expansion
+        basic_hits = memory_query(query, top_k, scope)
+        return basic_hits if basic_hits else []
+
+    # Step 3: Context window — fetch neighbors of top hits for continuity
+    # Adjacent items share a prefix in their ID (e.g., "src-abc123" chunks).
+    # This is a best-effort enhancement; skipped if IDs aren't sequential.
+    _expand_context_window(all_hits, seen_ids, scope)
+
+    # Step 4: Rerank against original query
     reranker = _get_reranker()
     if reranker and len(all_hits) > 1:
         pairs = [(query, h["text"][:512]) for h in all_hits]
@@ -271,7 +320,7 @@ async def memory_query_enhanced(
     all_hits.sort(key=lambda x: x["score"], reverse=True)
     top_hits = all_hits[:top_k]
 
-    # Step 4: Compress hits into focused knowledge brief
+    # Step 5: Compress into focused knowledge brief
     try:
         compressed = await compress_rag_hits(query, top_hits)
         return [{
@@ -282,3 +331,41 @@ async def memory_query_enhanced(
         }]
     except Exception:
         return top_hits
+
+
+def _expand_context_window(
+    hits: list[dict[str, Any]],
+    seen_ids: set[str],
+    scope: str | None,
+) -> None:
+    """Expand hits with adjacent chunks for context continuity.
+
+    If a stored item has 'chunk_index' in metadata, fetch chunk_index ± 1
+    from the same source. This preserves surrounding context that was lost
+    during chunking.
+    """
+    mem = _get_pipeline_memory()
+    neighbors_to_fetch: list[tuple[str, int]] = []
+
+    for h in list(hits):  # iterate over copy since we may append
+        meta = h.get("metadata", {})
+        chunk_idx = meta.get("chunk_index")
+        source_id = meta.get("source_id", "")
+        if chunk_idx is None or not source_id:
+            continue
+        # Request adjacent chunks
+        for offset in (-1, 1):
+            neighbor_id = f"{source_id}_chunk_{chunk_idx + offset}"
+            if neighbor_id not in seen_ids:
+                neighbors_to_fetch.append((neighbor_id, chunk_idx + offset))
+                seen_ids.add(neighbor_id)
+
+    if not neighbors_to_fetch:
+        return
+
+    # Batch fetch neighbors via public API
+    neighbor_ids = [nid for nid, _ in neighbors_to_fetch]
+    fetched = mem.get_by_ids(neighbor_ids)
+    for item in fetched:
+        item["score"] = 0.0  # neighbors get zero score; reranker will re-score
+        hits.append(item)

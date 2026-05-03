@@ -1,9 +1,10 @@
-"""RAG enhancement layer — summarize, query-expand, result-compress via GPT.
+"""RAG enhancement layer — summarize, HyDE, query-expand, result-compress via GPT.
 
-Three capabilities:
-1. summarize_for_rag   — compress long text into dense summary before embedding
-2. expand_query        — rewrite a single query into multiple diverse queries
-3. compress_rag_hits   — merge/distill retrieved hits into focused knowledge
+Four capabilities:
+1. summarize_for_rag    — compress long text into dense summary before embedding
+2. generate_hyde_doc    — generate pseudo-answer for better embedding retrieval
+3. expand_query         — rewrite a single query into multiple diverse queries
+4. compress_rag_hits    — merge/distill retrieved hits into focused knowledge
 """
 
 from __future__ import annotations
@@ -11,15 +12,26 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from src.config import DEFAULT_OPENAI_API_KEY, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
+from src.constants import RAG_MAX_CONCURRENT, RAG_SUMMARIZE_MIN_LENGTH
 from src.utils import extract_text_from_response, normalize_openai_base_url
 
+__all__ = [
+    "summarize_text", "summarize_batch", "summarize_rag_items",
+    "generate_hyde_document",
+    "expand_query",
+    "compress_rag_hits",
+]
+
 logger = logging.getLogger(__name__)
+
+_lock = threading.Lock()
 
 _CLEAN_HEADERS = {
     "User-Agent": "ResearchPlanner/2.0",
@@ -31,12 +43,6 @@ _CLEAN_HEADERS = {
     "X-Stainless-Runtime-Version": "",
 }
 
-# Minimum text length worth summarizing (shorter texts are returned as-is)
-MIN_SUMMARIZE_LEN = 500
-
-# Maximum concurrent GPT calls for batch summarization
-MAX_CONCURRENT = 5
-
 _llm: ChatOpenAI | None = None
 
 
@@ -44,17 +50,19 @@ def _get_llm() -> ChatOpenAI:
     """Build LLM for RAG enhancement. Uses RAG_* env vars if set, else falls back to OPENAI_*."""
     global _llm
     if _llm is None:
-        api_key = os.getenv("RAG_API_KEY") or os.getenv("OPENAI_API_KEY", DEFAULT_OPENAI_API_KEY)
-        base_url = os.getenv("RAG_BASE_URL") or os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
-        model = os.getenv("RAG_MODEL_ID") or os.getenv("OPENAI_CHAT_MODEL_ID", DEFAULT_OPENAI_MODEL)
-        _llm = ChatOpenAI(
-            api_key=api_key,
-            base_url=normalize_openai_base_url(base_url),
-            model=model,
-            temperature=0,
-            max_tokens=1024,
-            default_headers=_CLEAN_HEADERS,
-        )
+        with _lock:
+            if _llm is None:
+                api_key = os.getenv("RAG_API_KEY") or os.getenv("OPENAI_API_KEY", DEFAULT_OPENAI_API_KEY)
+                base_url = os.getenv("RAG_BASE_URL") or os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
+                model = os.getenv("RAG_MODEL_ID") or os.getenv("OPENAI_CHAT_MODEL_ID", DEFAULT_OPENAI_MODEL)
+                _llm = ChatOpenAI(
+                    api_key=api_key,
+                    base_url=normalize_openai_base_url(base_url) if base_url else None,
+                    model=model,
+                    temperature=0,
+                    max_tokens=2048,
+                    default_headers=_CLEAN_HEADERS,
+                )
     return _llm
 
 
@@ -69,14 +77,14 @@ _SUMMARIZE_SYSTEM = (
     "- Specific numbers, benchmarks, metrics\n"
     "- Author names, paper titles, tool/framework names\n"
     "- URLs if present\n"
-    "Output ONLY the summary, no preamble. Keep it under 300 words. "
+    "Output ONLY the summary, no preamble. Keep it under 500 words. "
     "Write in the same language as the input."
 )
 
 
 async def summarize_text(text: str) -> str:
     """Summarize a single text for RAG storage. Returns original if too short."""
-    if len(text) < MIN_SUMMARIZE_LEN:
+    if len(text) < RAG_SUMMARIZE_MIN_LENGTH:
         return text
     llm = _get_llm()
     try:
@@ -95,7 +103,7 @@ async def summarize_text(text: str) -> str:
 
 async def summarize_batch(texts: list[str]) -> list[str]:
     """Summarize multiple texts concurrently with rate limiting and progress tracking."""
-    sem = asyncio.Semaphore(MAX_CONCURRENT)
+    sem = asyncio.Semaphore(RAG_MAX_CONCURRENT)
     total = len(texts)
     done = 0
 
@@ -125,16 +133,56 @@ async def summarize_rag_items(items: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# 2. Query expansion — single query → multiple diverse queries
+# 2. HyDE — Hypothetical Document Embedding
+# ---------------------------------------------------------------------------
+# Instead of embedding a short query, generate a hypothetical answer paragraph,
+# then use THAT paragraph's embedding for retrieval. Closes the representation
+# gap between short queries and long stored documents.
+
+_HYDE_SYSTEM = (
+    "You are a research expert. Given a research question, write a detailed "
+    "hypothetical paragraph (300-400 words) that would appear in a paper "
+    "answering this question. Include specific technical terms, method names, "
+    "algorithm details, and plausible benchmark results. Do NOT hedge or say 'I don't know'. "
+    "Write as if this is an excerpt from an actual published paper."
+)
+
+
+async def generate_hyde_document(query: str) -> str:
+    """Generate a hypothetical answer document for HyDE retrieval.
+
+    The returned text is NOT factual — it's a plausible pseudo-document
+    whose embedding is closer to relevant stored documents than the
+    short query embedding would be.
+    """
+    llm = _get_llm()
+    try:
+        resp = await llm.ainvoke([
+            SystemMessage(content=_HYDE_SYSTEM),
+            HumanMessage(content=f"Research question: {query}"),
+        ])
+        text = extract_text_from_response(resp.content).strip()
+        if len(text) < 50:
+            return query  # fallback to original query
+        return text
+    except Exception as e:
+        logger.warning("HyDE generation failed: %s", e)
+        return query
+
+
+# ---------------------------------------------------------------------------
+# 3. Query expansion — single query → multiple diverse queries
 # ---------------------------------------------------------------------------
 
 _EXPAND_SYSTEM = (
     "You are a search query expansion specialist. Given a research query, "
-    "generate 3 diverse reformulations that cover different angles:\n"
+    "generate 5 diverse reformulations that cover different angles:\n"
     "- Query 1: More specific (add technical terms, paper names, benchmarks)\n"
     "- Query 2: Broader/related (synonyms, adjacent concepts)\n"
-    "- Query 3: Practical/applied (implementations, tools, real-world use)\n\n"
-    "Output EXACTLY 3 lines, one query per line. No numbering, no explanation."
+    "- Query 3: Practical/applied (implementations, tools, real-world use)\n"
+    "- Query 4: Academic/theoretical (formal definitions, mathematical foundations)\n"
+    "- Query 5: Alternative perspective (different research community's terminology)\n\n"
+    "Output EXACTLY 5 lines, one query per line. No numbering, no explanation."
 )
 
 
@@ -154,14 +202,14 @@ async def expand_query(query: str) -> list[str]:
         ]
         if not lines:
             return [query]
-        return lines[:3]
+        return lines[:5]
     except Exception as e:
         logger.warning("Query expansion failed: %s", e)
         return [query]
 
 
 # ---------------------------------------------------------------------------
-# 3. Compress RAG hits — merge retrieved results into focused knowledge
+# 4. Compress RAG hits — merge retrieved results into focused knowledge
 # ---------------------------------------------------------------------------
 
 _COMPRESS_SYSTEM = (
@@ -171,7 +219,7 @@ _COMPRESS_SYSTEM = (
     "- Preserve specific facts: numbers, URLs, names, benchmarks\n"
     "- Organize by relevance to the query\n"
     "- Flag contradictions between fragments\n"
-    "Output a concise knowledge brief (under 500 words). No preamble. "
+    "Output a detailed knowledge brief (under 800 words). No preamble. "
     "Write in the same language as the query."
 )
 

@@ -26,11 +26,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if sys.platform == "win32":
+    import io
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+
 from src.memory import ChromaMemory, get_memory
 from src.utils import stable_hash
 
-CHUNK_SIZE = 800
-CHUNK_OVERLAP = 150
+CHUNK_SIZE = 1500
+CHUNK_OVERLAP = 200
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".yaml", ".yml"}
 
 _HEADING_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)
@@ -192,7 +197,7 @@ async def _search_raw(query: str, top_k: int) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     import httpx
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=30.0)) as client:
         for adapter in adapters:
             try:
                 hits = await adapter.search(query, top_k, client)
@@ -215,7 +220,7 @@ async def _verify_and_build_items(
     verified: list[dict[str, Any]] = []
     import httpx
     async with httpx.AsyncClient(
-        timeout=15,
+        timeout=httpx.Timeout(60.0, connect=30.0),
         headers={"User-Agent": "ResearchPlanner/2.0 (+verify)"},
     ) as vc:
         for r in results:
@@ -324,19 +329,14 @@ def _build_seed_queries() -> list[str]:
         q = tmpl.replace("{topic}", topic[:100]) if "{topic}" in tmpl else tmpl
         queries.append(q)
 
-    # 4. Each researcher's query_perspective + topic → targeted seed
+    # 4. All roles' query_perspective + topic → targeted seed (generic, not hardcoded)
     roles = cfg.get("roles", {})
-    for role_key in ("engineering_researcher", "product_researcher",
-                     "trend_researcher", "risk_researcher"):
-        role_cfg = roles.get(role_key, {})
+    for role_key, role_cfg in roles.items():
+        if not isinstance(role_cfg, dict):
+            continue
         perspective = role_cfg.get("query_perspective", "")
         if perspective:
             queries.append(f"{perspective} {topic[:80]}")
-
-    # 5. Each researcher's brief_focus → additional angle
-    for role_key in ("engineering_researcher", "product_researcher",
-                     "trend_researcher", "risk_researcher"):
-        role_cfg = roles.get(role_key, {})
         focus = role_cfg.get("brief_focus", "")
         if focus and len(focus) > 15:
             queries.append(focus[:200])
@@ -361,17 +361,19 @@ def _build_seed_queries() -> list[str]:
 
 
 async def _generate_foundation_queries(topic: str, constraints: str) -> list[str]:
-    """Use GPT to generate foundational knowledge queries for the topic.
-
-    These queries target surveys, tutorials, overviews and core concepts —
-    the kind of background knowledge that should exist in the RAG before
-    any actual research run begins.
-    """
+    """Use GPT to generate foundational knowledge queries for the topic."""
     import os
     from langchain_openai import ChatOpenAI
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from src.config import DEFAULT_OPENAI_API_KEY, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
+    from langchain_core.messages import HumanMessage
+    from src.config import (
+        DEFAULT_OPENAI_API_KEY,
+        DEFAULT_OPENAI_BASE_URL,
+        DEFAULT_OPENAI_MODEL,
+        get_research_direction_config,
+        build_direction_context,
+    )
     from src.utils import normalize_openai_base_url
+    from src.project import get_prompt
 
     _CLEAN_HEADERS = {
         "User-Agent": "ResearchPlanner/2.0",
@@ -382,43 +384,42 @@ async def _generate_foundation_queries(topic: str, constraints: str) -> list[str
 
     api_key = os.getenv("RAG_API_KEY") or os.getenv("OPENAI_API_KEY", DEFAULT_OPENAI_API_KEY)
     base_url = os.getenv("RAG_BASE_URL") or os.getenv("OPENAI_BASE_URL", DEFAULT_OPENAI_BASE_URL)
-    model = os.getenv("RAG_MODEL_ID") or os.getenv("OPENAI_CHAT_MODEL_ID", DEFAULT_OPENAI_MODEL)
+    model = os.getenv("FOUNDATION_QUERY_MODEL") or os.getenv("OPENAI_CHAT_MODEL_ID", DEFAULT_OPENAI_MODEL)
 
     llm = ChatOpenAI(
         api_key=api_key,
-        base_url=normalize_openai_base_url(base_url),
+        base_url=normalize_openai_base_url(base_url) if base_url else None,
         model=model,
         temperature=0,
         max_tokens=1024,
+        timeout=60,
         default_headers=_CLEAN_HEADERS,
     )
 
-    system = (
-        "You are a research knowledge base builder. Given a research topic, "
-        "generate search queries that will retrieve FOUNDATIONAL background knowledge: "
-        "surveys, tutorials, overviews, key concepts, core methods, seminal papers, "
-        "datasets, benchmarks, and major research groups. "
-        "Cover the topic broadly — think of all the sub-fields, related techniques, "
-        "historical context, and adjacent domains a researcher needs to understand. "
-        "Generate as many queries as needed for comprehensive coverage (typically 15-30). "
-        "Output one query per line. No numbering, no explanation."
+    direction_cfg = get_research_direction_config()
+    direction = build_direction_context(direction_cfg)
+
+    prompt_text = get_prompt("foundation_query_generation").format(
+        topic=topic,
+        constraints=constraints,
+        direction=direction,
     )
-    user = f"Topic: {topic}\nConstraints: {constraints}"
 
     try:
-        resp = await llm.ainvoke([
-            SystemMessage(content=system),
-            HumanMessage(content=user),
-        ])
+        resp = await llm.ainvoke([HumanMessage(content=prompt_text)])
         content = resp.content if isinstance(resp.content, str) else str(resp.content)
         lines = [
             ln.strip().lstrip("0123456789.-) ")
             for ln in content.splitlines()
             if ln.strip() and len(ln.strip()) >= 8
         ]
+        if not lines:
+            print(f"  [WARN] LLM returned content but no valid lines extracted. Raw length: {len(content)}")
         return lines
     except Exception as e:
-        print(f"  [WARN] Foundation query generation failed: {e}")
+        print(f"  [ERROR] Foundation query generation failed: {type(e).__name__}: {e}")
+        import traceback
+        traceback.print_exc()
         return []
 
 

@@ -64,15 +64,26 @@ def merge_search_results(
     return rrf_fusion(ranked_lists, key="url")
 
 
-def score_candidate(query: str, source: dict[str, Any]) -> float:
-    qtok = query_tokens(query) or query_tokens(source.get("title", ""))
+def score_candidate(query: str, source: dict[str, Any], qtok: list[str] | None = None) -> float:
+    # Filter single-char tokens: Chinese single chars are too common to be
+    # meaningful relevance signals (e.g. '因' matches unrelated news).
+    if qtok is None:
+        qtok = [t for t in query_tokens(query) if len(t) >= 2]
+    if not qtok:
+        return 0.0
+
     title = str(source.get("title", "")).lower()
     snippet = str(source.get("snippet", "")).lower()
     providers = source.get("providers", set())
     pcount = len(providers) if isinstance(providers, set) else len(list(providers))
 
-    title_hits = sum(1 for t in qtok if t in title)
-    snippet_hits = sum(1 for t in qtok if t in snippet)
+    # Optimize: use set intersection instead of O(n*m) string search
+    qtok_set = set(qtok)
+    title_words = set(title.split())
+    snippet_words = set(snippet.split())
+    title_hits = len(qtok_set & title_words)
+    snippet_hits = len(qtok_set & snippet_words)
+
     phrase = " ".join(qtok[:3]).strip()
     phrase_boost = 2.0 if phrase and phrase in f"{title} {snippet}" else 0.0
     provider_boost = 0.5 * pcount
@@ -81,15 +92,26 @@ def score_candidate(query: str, source: dict[str, Any]) -> float:
 
 
 def rerank(query: str, merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    ranked = [{**s, "rank_score": round(score_candidate(query, s), 6)} for s in merged]
+    qtok = [t for t in query_tokens(query) if len(t) >= 2]
+    ranked = [{**s, "rank_score": round(score_candidate(query, s, qtok), 6)} for s in merged]
     ranked.sort(key=lambda x: x["rank_score"], reverse=True)
+    # Drop results with zero relevance (no query token overlap at all)
+    ranked = [r for r in ranked if r["rank_score"] > 0]
     return ranked
 
 
-def _is_reachable(status: int | None) -> bool:
+def _is_not_server_error(status: int | None) -> bool:
+    """Check if HTTP status is not a server error (5xx).
+
+    Returns True for: 2xx, 3xx, 4xx (except auth errors which indicate unreachable content).
+    Returns False for: None, 5xx, or auth errors (401, 403, 405).
+    """
     if status is None:
         return False
-    return status < 400 or status in (401, 403, 405)
+    # Treat auth errors as unreachable (content exists but inaccessible)
+    if status in (401, 403, 405):
+        return False
+    return status < 500
 
 
 async def _check_url(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
@@ -99,7 +121,7 @@ async def _check_url(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
     try:
         head = await client.head(url, follow_redirects=True, timeout=timeout)
         head_status = head.status_code
-        if _is_reachable(head_status):
+        if _is_not_server_error(head_status):
             return {"reachable": True, "status_code": head_status, "error": None}
     except Exception as ex:
         errors.append(f"HEAD {type(ex).__name__}: {ex}")
@@ -107,7 +129,7 @@ async def _check_url(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
     try:
         async with client.stream("GET", url, follow_redirects=True, timeout=timeout) as resp:
             code = resp.status_code
-        if _is_reachable(code):
+        if _is_not_server_error(code):
             return {"reachable": True, "status_code": code, "error": None}
         errors.append(f"GET HTTP {code}")
         return {"reachable": False, "status_code": code, "error": "; ".join(errors)}

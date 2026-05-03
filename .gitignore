@@ -10,10 +10,12 @@ build/
 
 # Environment & secrets
 .env
+.env.backup
 
 # Generated output
 runs/
 final_plan.md
+resume.log
 
 # RAG data
 data/
@@ -21,6 +23,9 @@ data/
 # Workspace
 workspace.json
 projects/
+
+# Experience data (runtime, per-machine)
+experience.json
 
 # IDE
 .vscode/

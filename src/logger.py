@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from src.config import DEFAULT_RUN_LOG_DIR
+from src.error_handling import safe_write_text
+from src.security import sanitize_filename
 from src.utils import json_safe, utc_now
 
 
@@ -33,28 +35,28 @@ class RunLogger:
             "status": status,
             **json_safe(payload),
         }
-        with self.events_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        try:
+            with self.events_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as e:
+            print(f"[WARN] Failed to write event log: {e}")
 
     def save_json(self, filename: str, obj: Any) -> Path:
         path = self.run_dir / filename
-        path.write_text(
-            json.dumps(json_safe(obj), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        content = json.dumps(json_safe(obj), ensure_ascii=False, indent=2)
+        safe_write_text(path, content, filename)
         return path
 
     def save_text(self, filename: str, content: str) -> Path:
-        path = self.run_dir / filename
-        path.write_text(content, encoding="utf-8")
+        safe_name = sanitize_filename(filename)
+        path = self.run_dir / safe_name
+        safe_write_text(path, content, safe_name)
         return path
 
     def save_failure_sample(self, stage: str, payload: dict[str, Any]) -> Path:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         filename = f"{stage}_{ts}.json"
         path = self.failure_dir / filename
-        path.write_text(
-            json.dumps(json_safe(payload), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        content = json.dumps(json_safe(payload), ensure_ascii=False, indent=2)
+        safe_write_text(path, content, filename)
         return path

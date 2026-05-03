@@ -104,6 +104,27 @@ class ReasoningChain:
     def to_list(self) -> list[dict[str, Any]]:
         return [s.to_dict() for s in self._steps]
 
+    @classmethod
+    def from_list(cls, data: list[dict[str, Any]]) -> ReasoningChain:
+        """Reconstruct a ReasoningChain from serialized step dicts."""
+        chain = cls()
+        for d in data:
+            step = ReasoningStep(
+                step_id=d["step_id"],
+                parent_id=d.get("parent_id"),
+                node=d["node"],
+                action=d["action"],
+                input_summary=d.get("input_summary", ""),
+                output_summary=d.get("output_summary", ""),
+                status=d.get("status", "ok"),
+                evidence_ids=d.get("evidence_ids", []),
+                timestamp=d.get("timestamp", ""),
+                metadata=d.get("metadata", {}),
+            )
+            chain._steps.append(step)
+            chain._counter += 1
+        return chain
+
     def save(self, path: str) -> None:
         from pathlib import Path
         Path(path).write_text(

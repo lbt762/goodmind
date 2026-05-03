@@ -1,40 +1,40 @@
-"""Researcher graph nodes — engineering, product, trend, risk.
+"""Researcher nodes — Send-based single-perspective query and report workers.
 
-4 query nodes (parallel) + 4 report nodes (parallel), generated from a
-declarative config table. All prompt templates loaded from project.yaml.
+Both query and report use single LLM calls (not ReAct agents).
+Evidence is already prepared by search → url_verify; report nodes synthesize it.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from src.graph import PipelineState
+from langchain_core.runnables import RunnableConfig
 
-from src.agents.providers import Providers
+from src.agents.providers import get_registry
 from src.memory import memory_query_enhanced
-from src.project import get_prompt, get_role_config, get_spec_config, load_project_config
-from src.roles import get_llm
-from src.utils import build_messages, extract_evidence_ids, extract_text_from_response, format_evidence_table
+from src.project import get_prompt, load_project_config
+from src.utils import (
+    build_messages,
+    count_words,
+    extract_evidence_ids,
+    extract_text_from_response,
+    format_evidence_table,
+)
+
+# Quality gate thresholds — reports below these are flagged as thin
+MIN_REPORT_WORDS = 800
+MIN_REPORT_EIDS = 3
 
 _CFG = load_project_config()
 
-# ---------------------------------------------------------------------------
-# Researcher perspectives — single source of truth for all 4 researchers
-# ---------------------------------------------------------------------------
-_PERSPECTIVES = (
-    # (prefix, role_config_key, spec_key, query_role, report_role)
-    ("engineering", "engineering_researcher", "engineering", "engineering_query", "engineering_report"),
-    ("product",     "product_researcher",     "product",     "product_query",     "product_report"),
-    ("trend",       "trend_researcher",       "trend",       "trend_query",       "trend_report"),
-    ("risk",        "risk_researcher",        "risk",        "risk_query",        "risk_report"),
-)
 
 # ---------------------------------------------------------------------------
-# Query generation helpers
+# Query generation
 # ---------------------------------------------------------------------------
+# Thinking models (e.g. Claude with extended thinking) sometimes leak
+# internal reasoning as output lines. Filter these from query results.
 _THINKING_NOISE = re.compile(
     r"^(thinking|exploring|focusing|surveying|targeting|considering|analyzing|let me)",
     re.IGNORECASE,
@@ -42,7 +42,6 @@ _THINKING_NOISE = re.compile(
 
 
 def _extract_query_lines(resp_content: str, fallback: str) -> str:
-    """Extract up to 3 query lines from LLM response, filtering thinking noise."""
     text = extract_text_from_response(resp_content)
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     if not text:
@@ -61,19 +60,31 @@ def _extract_query_lines(resp_content: str, fallback: str) -> str:
     return "\n".join(queries) if queries else fallback
 
 
-def _fill_query(state: "PipelineState", perspective: str) -> str:
-    return get_prompt("query").format_map({
-        "perspective": perspective,
+async def generate_query_node(
+    state: dict[str, Any], config: RunnableConfig,
+) -> dict[str, Any]:
+    """Generate search queries for a single perspective (Send worker)."""
+    perspective = state["perspective"]
+    registry = get_registry()
+    llm = registry.get(perspective.get("provider", "gpt"))
+
+    prompt = get_prompt("query").format_map({
+        "perspective": perspective.get("description", perspective["name"]),
         "topic": state["topic"],
         "constraints": state["constraints"],
-        "direction": state["direction_context"],
-        "guidance": _CFG.get("query_guidance", ""),
+        "direction": state.get("direction_context", ""),
+        "guidance": perspective.get("query_guidance", _CFG.get("query_guidance", "")),
     })
+    resp = await llm.ainvoke(build_messages(get_prompt("query_system"), prompt))
+    text = _extract_query_lines(resp.content, state["topic"])
+
+    return {"queries": [{"perspective": perspective["name"], "text": text}]}
 
 
 # ---------------------------------------------------------------------------
-# Report generation helpers (with RAG enhancement)
+# Report generation — single LLM call with RAG-enhanced context
 # ---------------------------------------------------------------------------
+
 def _format_rag_hits(hits: list[dict[str, Any]]) -> str:
     if not hits:
         return "(no prior knowledge available)"
@@ -89,94 +100,57 @@ def _format_rag_hits(hits: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
-async def _fill_report(spec_key: str, state: "PipelineState", focus: str) -> str:
-    """Build report prompt with RAG-enhanced knowledge retrieval."""
-    spec = get_spec_config(spec_key)
-    focus_areas = "\n".join(f"{i+1}) {f}" for i, f in enumerate(spec["focus_areas"]))
-    sections = "\n".join(f"- {s}" for s in spec["output_sections"])
+async def write_report_node(
+    state: dict[str, Any], config: RunnableConfig,
+) -> dict[str, Any]:
+    """Write a research report for a single perspective (Send worker).
+
+    Uses a single LLM call with all evidence + RAG knowledge in prompt.
+    Evidence is already high-quality from search → url_verify pipeline.
+    """
+    perspective = state["perspective"]
+    registry = get_registry()
+    llm = registry.get(perspective.get("provider", "gpt"))
+
+    # Prefer structured evidence table; fall back to raw search results
+    # if evidence hasn't been built yet (shouldn't happen in normal flow).
     evidence = state.get("evidence_table", [])
-    rag_query = f"{state['topic']} {focus}"
+    evidence_text = format_evidence_table(evidence) if evidence else json.dumps(
+        state.get("sources", [])[:10], ensure_ascii=False,
+    )
+
+    # RAG knowledge retrieval
+    rag_query = f"{state['topic']} {perspective.get('focus', perspective['name'])}"
     rag_hits = await memory_query_enhanced(rag_query, top_k=3)
     rag_text = _format_rag_hits(rag_hits)
-    return get_prompt("report").format_map({
-        "role_intro": spec["role_intro"],
-        "task": spec["task"],
+
+    prompt = get_prompt("report_v2").format_map({
+        "perspective_name": perspective["name"],
+        "perspective_description": perspective.get("description", ""),
+        "perspective_focus": perspective.get("focus", ""),
         "topic": state["topic"],
         "constraints": state["constraints"],
-        "direction": state["direction_context"],
-        "sources_json": format_evidence_table(evidence) if evidence else json.dumps(state["sources"][:10], ensure_ascii=False),
-        "focus": focus,
-        "focus_areas": focus_areas,
-        "output_sections": sections,
-        "safety_note": spec["safety_note"],
+        "direction": state.get("direction_context", ""),
+        "sources_json": evidence_text,
         "rag_knowledge": rag_text,
     })
 
+    system = (
+        f"You are a research specialist investigating: {perspective['name']}. "
+        f"Your expertise: {perspective.get('description', '')}. "
+        "Write thorough, evidence-grounded analysis with inline [E###] citations."
+    )
+    resp = await llm.ainvoke(build_messages(system, prompt))
+    text = extract_text_from_response(resp.content)
 
-# ---------------------------------------------------------------------------
-# Node factories — generate query and report nodes from the config table
-# ---------------------------------------------------------------------------
-def _make_query_node(role_cfg_key: str, query_role: str):
-    """Generate an async query node for one research perspective."""
-    cfg = get_role_config(role_cfg_key)
+    word_count = count_words(text)
+    eid_count = len(extract_evidence_ids(text))
+    is_thin = word_count < MIN_REPORT_WORDS or eid_count < MIN_REPORT_EIDS
 
-    async def _node(state: "PipelineState", providers: Providers) -> dict[str, Any]:
-        llm = get_llm(providers, query_role)
-        prompt = _fill_query(state, cfg["query_perspective"])
-        resp = await llm.ainvoke(build_messages(get_prompt("query_system"), prompt))
-        return {query_role: _extract_query_lines(resp.content, state["topic"])}
-
-    _node.__name__ = f"{query_role}_node"
-    _node.__qualname__ = f"{query_role}_node"
-    return _node
-
-
-def _make_report_node(role_cfg_key: str, spec_key: str, report_role: str):
-    """Generate an async report node for one research perspective."""
-    cfg = get_role_config(role_cfg_key)
-
-    async def _node(state: "PipelineState", providers: Providers) -> dict[str, Any]:
-        llm = get_llm(providers, report_role)
-        chain = state.get("reasoning_chain")
-        prompt_text = await _fill_report(spec_key, state, cfg["brief_focus"])
-        if chain:
-            chain.add_step(report_role, "query", cfg["brief_focus"], f"Generating {report_role}")
-        resp = await llm.ainvoke(build_messages(cfg["system"], prompt_text))
-        text = extract_text_from_response(resp.content)
-        if chain:
-            eids = extract_evidence_ids(text)
-            chain.add_step(
-                report_role, "synthesize", "LLM response",
-                f"{len(text.split())} words, {len(eids)} citations",
-                evidence_ids=eids,
-            )
-        return {report_role: text}
-
-    _node.__name__ = f"{report_role}_node"
-    _node.__qualname__ = f"{report_role}_node"
-    return _node
-
-
-# ---------------------------------------------------------------------------
-# Generate all 8 nodes from the perspective table
-# ---------------------------------------------------------------------------
-def _generate_nodes() -> dict[str, Any]:
-    """Build all query and report node functions from _PERSPECTIVES."""
-    nodes = {}
-    for _prefix, role_cfg_key, spec_key, query_role, report_role in _PERSPECTIVES:
-        nodes[f"{query_role}_node"] = _make_query_node(role_cfg_key, query_role)
-        nodes[f"{report_role}_node"] = _make_report_node(role_cfg_key, spec_key, report_role)
-    return nodes
-
-
-_NODES = _generate_nodes()
-
-# Public API — same names as before for backward compatibility with graph.py
-engineering_query_node = _NODES["engineering_query_node"]
-engineering_report_node = _NODES["engineering_report_node"]
-product_query_node = _NODES["product_query_node"]
-product_report_node = _NODES["product_report_node"]
-trend_query_node = _NODES["trend_query_node"]
-trend_report_node = _NODES["trend_report_node"]
-risk_query_node = _NODES["risk_query_node"]
-risk_report_node = _NODES["risk_report_node"]
+    return {"reports": [{
+        "perspective": perspective["name"],
+        "text": text,
+        "word_count": word_count,
+        "eid_count": eid_count,
+        "is_thin": is_thin,
+    }]}

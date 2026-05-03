@@ -1,54 +1,47 @@
-"""Base agent infrastructure — node factories that eliminate boilerplate.
+"""Base agent infrastructure — node factory using RunnableConfig.
 
 All agent nodes follow the same pattern:
-  1. Load role config + prompt template from project.yaml
-  2. Format prompt with state variables
-  3. Call LLM via roles.get_llm()
-  4. Extract text from response (handling thinking model output)
-  5. Optionally track reasoning chain steps
+  1. Extract providers/logger from RunnableConfig
+  2. Load role config + prompt template
+  3. Format prompt with state variables
+  4. Call LLM via roles.get_llm()
+  5. Extract text and optionally track reasoning chain
 
-This module provides factories that encode this pattern once, so individual
-agent files only declare *what* varies (role name, prompt name, state mappings).
+This module encodes the pattern once via make_simple_node().
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 
 if TYPE_CHECKING:
-    from src.agents.providers import Providers
-    from src.graph import PipelineState
     from src.reasoning_chain import ReasoningChain
 
 from src.project import get_prompt, get_role_config
 from src.roles import get_llm
 from src.utils import (
     build_messages,
+    count_words,
     extract_evidence_ids,
     extract_text_from_response,
-    format_evidence_table,
 )
 
-# Type alias for the prompt-variable builder function
-StateMapper = Callable[["PipelineState"], dict[str, str]]
+StateMapper = Callable[[Any], dict[str, str]]
 
 
 def _invoke_with_chain(
     chain: "ReasoningChain | None",
     node_name: str,
     text: str,
-    pre_label: str = "",
 ) -> None:
-    """Log reasoning chain steps if chain tracking is active."""
     if chain is None:
         return
     eids = extract_evidence_ids(text)
-    word_count = len(text.split())
     chain.add_step(
         node_name, "synthesize", "LLM response",
-        f"{word_count} words, {len(eids)} citations",
+        f"{count_words(text)} words, {len(eids)} citations",
         evidence_ids=eids,
     )
 
@@ -62,28 +55,25 @@ def make_simple_node(
     track_chain: bool = False,
     extract_text: bool = True,
 ):
-    """Factory: create an async node that formats a prompt, calls LLM, returns text.
+    """Factory: create a LangGraph node that reads dependencies from RunnableConfig.
 
-    Args:
-        role: Key in ROLE_MAP (e.g. "planner", "verifier")
-        prompt_name: Key in prompts.yaml (e.g. "draft", "verify")
-        state_mapper: Function that extracts prompt variables from PipelineState
-        output_key: State key to write the result into
-        track_chain: Whether to log reasoning chain steps
-        extract_text: Whether to run extract_text_from_response on the result
+    The generated node has signature (state, config: RunnableConfig) -> dict,
+    which LangGraph calls automatically with the config passed to astream/ainvoke.
     """
     cfg = get_role_config(_role_config_name(role))
 
-    async def _node(
-        state: "PipelineState", providers: Providers,
-    ) -> dict[str, Any]:
+    async def _node(state: Any, config: RunnableConfig) -> dict[str, Any]:
+        providers = config["configurable"]["providers"]
         llm = get_llm(providers, role)
         variables = state_mapper(state)
         prompt_text = get_prompt(prompt_name).format_map(variables)
         messages = build_messages(cfg["system"], prompt_text)
 
-        chain = state.get("reasoning_chain") if track_chain else None
-        if chain:
+        chain = None
+        if track_chain:
+            from src.reasoning_chain import ReasoningChain
+            chain_data = state.get("reasoning_chain") or []
+            chain = ReasoningChain.from_list(chain_data)
             chain.add_step(role, "query", output_key, f"Generating {output_key}")
 
         resp = await llm.ainvoke(messages)
@@ -92,7 +82,10 @@ def make_simple_node(
         if chain:
             _invoke_with_chain(chain, role, text)
 
-        return {output_key: text}
+        result: dict[str, Any] = {output_key: text}
+        if chain:
+            result["reasoning_chain"] = chain.to_list()
+        return result
 
     _node.__name__ = f"{role}_node"
     _node.__qualname__ = f"{role}_node"
@@ -100,16 +93,11 @@ def make_simple_node(
 
 
 def _role_config_name(role: str) -> str:
-    """Map ROLE_MAP keys to project.yaml role config names.
-
-    ROLE_MAP uses keys like 'engineering_query', 'engineering_report', 'planner'.
-    project.yaml uses 'engineering_researcher', 'planner', etc.
-    """
-    # Direct matches (planner, verifier, etc.)
+    """Map ROLE_MAP keys to project.yaml role config names."""
     _DIRECT = {
         "deep_analysis": "deep_analyst",
         "planner": "planner",
-        "self_refiner": "planner",  # shares planner config
+        "self_refiner": "planner",
         "verifier": "verifier",
         "technical_reviewer": "technical_reviewer",
         "product_reviewer": "product_reviewer",
@@ -118,7 +106,6 @@ def _role_config_name(role: str) -> str:
     }
     if role in _DIRECT:
         return _DIRECT[role]
-    # Researcher roles: engineering_query -> engineering_researcher
     for prefix in ("engineering", "product", "trend", "risk"):
         if role.startswith(prefix):
             return f"{prefix}_researcher"

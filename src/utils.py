@@ -1,13 +1,26 @@
 import hashlib
 import re
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 
 
 def clean_text(text: str | None, limit: int = 320) -> str:
     return " ".join((text or "").split())[:limit]
+
+
+def count_words(text: str) -> int:
+    """CJK-aware word count: each CJK character = 1 word, plus English words."""
+    cjk = sum(
+        1 for c in text
+        if '\u4e00' <= c <= '\u9fff'
+        or '\u3040' <= c <= '\u30ff'
+        or '\uac00' <= c <= '\ud7af'
+    )
+    ascii_words = len(re.findall(r'[a-zA-Z0-9]+', text))
+    return cjk + ascii_words
 
 
 def extract_text_from_response(content: Any) -> str:
@@ -51,20 +64,62 @@ def json_safe(value: Any) -> Any:
 def normalize_openai_base_url(base_url: str) -> str:
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
-        return "http://127.0.0.1:8317/v1"
+        raise ValueError(
+            "OpenAI base_url is empty. Set the corresponding *_BASE_URL env var "
+            "in .env (e.g. OPENAI_BASE_URL=https://your-proxy/v1)."
+        )
     if normalized.endswith("/v1"):
         return normalized
     return f"{normalized}/v1"
 
 
+def _has_cjk(text: str) -> bool:
+    return any('\u4e00' <= c <= '\u9fff' for c in text)
+
+
 def query_tokens(text: str) -> list[str]:
-    return list(dict.fromkeys(re.findall(r"[\w]+", (text or "").lower(), flags=re.UNICODE)))
+    """Extract meaningful tokens from a query for relevance scoring.
+
+    Uses jieba word segmentation for Chinese text, standard regex for English.
+    Mixed text (Chinese + English) is handled by segmenting the whole string
+    so cross-language terms stay intact.
+    Single-char tokens are excluded — too common to be meaningful signals.
+    """
+    if not text:
+        return []
+
+    if _has_cjk(text):
+        try:
+            import jieba
+            # cut_for_search mode adds bigrams on top of normal segmentation,
+            # which improves recall for compound terms.
+            words = list(jieba.cut_for_search(text.lower()))
+            return list(dict.fromkeys(w for w in words if len(w) >= 2 and w.strip()))
+        except ImportError:
+            # jieba not available: fall back to bigram splitting
+            raw = re.findall(r"[\w]+", text.lower(), flags=re.UNICODE)
+            tokens: list[str] = []
+            for tok in raw:
+                if len(tok) >= 2:
+                    tokens.append(tok)
+                    if not tok.isascii():
+                        for i in range(len(tok) - 1):
+                            tokens.append(tok[i:i+2])
+            return list(dict.fromkeys(tokens))
+
+    # Pure ASCII / Latin text
+    return list(dict.fromkeys(
+        t for t in re.findall(r"[\w]+", text.lower())
+        if len(t) >= 2
+    ))
 
 
 # ---------------------------------------------------------------------------
 # Reciprocal Rank Fusion (RRF)
 # ---------------------------------------------------------------------------
-RRF_K = 60  # standard RRF constant
+# Standard RRF damping constant. Higher K reduces the influence of high-ranked
+# items, making fusion more uniform. 60 is the standard from Cormack et al.
+RRF_K = 60
 
 
 def rrf_fusion(
@@ -135,53 +190,179 @@ def extract_evidence_ids(text: str) -> list[str]:
     return list(dict.fromkeys(f"E{m.group(1)}" for m in _EVIDENCE_ID_RE.finditer(text)))
 
 
-def format_evidence_table(evidence: list[dict[str, Any]]) -> str:
-    """Format evidence items into a numbered reference table for prompts."""
-    if not evidence:
-        return "(no evidence available)"
-    lines = []
-    for item in evidence:
-        eid = item.get("eid", "?")
-        title = item.get("title", "")
-        url = item.get("url", "")
-        snippet = item.get("snippet", "")[:200]
-        claim = item.get("claim", "")
-        confidence = item.get("confidence", "")
-        origin = item.get("query_origin", "")
-        line = f"[{eid}] {title}"
-        if claim:
-            line += f"\n    Claim: {claim}"
-        if url:
-            line += f"\n    URL: {url}"
-        if snippet:
-            line += f"\n    Detail: {snippet}"
-        if confidence:
-            line += f"  [{confidence}]"
-        verified = item.get("url_verified")
-        if verified is not None:
-            tag = "REACHABLE" if verified else "UNREACHABLE"
-            line += f"  [{tag}]"
-            if item.get("title_match"):
-                line += " [TITLE_MATCH]"
-        source_tier = item.get("source_tier")
-        if source_tier:
-            line += f"  [{source_tier.upper()}]"
-        if item.get("citable") is False and verified is not None:
-            line += "  [UNCITABLE]"
-        if origin:
-            line += f"\n    Source: {origin}"
+def _format_evidence_item_full(item: dict[str, Any]) -> str:
+    """Format a single evidence item with all fields (for citation-critical nodes).
+
+    extracted_text is only included when title_match=True (page content matches
+    the claimed title). When title_match=False, extracted_text is typically from
+    a wrong page (redirects, paywalls) and would mislead downstream LLMs.
+    """
+    eid = item.get("eid", "?")
+    title = item.get("title", "")
+    url = item.get("url", "")
+    snippet = item.get("snippet", "")[:200]
+    claim = item.get("claim", "")
+    confidence = item.get("confidence", "")
+    origin = item.get("query_origin", "")
+    line = f"[{eid}] {title}"
+    if claim:
+        line += f"\n    Claim: {claim}"
+    if url:
+        line += f"\n    URL: {url}"
+    if snippet:
+        line += f"\n    Detail: {snippet}"
+    if confidence:
+        line += f"  [{confidence}]"
+    verified = item.get("url_verified")
+    if verified is not None:
+        tag = "REACHABLE" if verified else "UNREACHABLE"
+        line += f"  [{tag}]"
+        if item.get("title_match"):
+            line += " [TITLE_MATCH]"
+    source_tier = item.get("source_tier")
+    if source_tier:
+        line += f"  [{source_tier.upper()}]"
+    if item.get("citable") is False and verified is not None:
+        line += "  [UNCITABLE]"
+    if origin:
+        line += f"\n    Source: {origin}"
+    # Only include extracted_text when title actually matches page content
+    if item.get("title_match"):
         extracted = item.get("extracted_text", "")
         if extracted:
-            line += f"\n    Content: {extracted[:500]}"
-        lines.append(line)
-    return "\n\n".join(lines)
+            line += f"\n    Content: {extracted[:150]}"
+    return line
+
+
+def _format_evidence_item_compact(item: dict[str, Any]) -> str:
+    """Format a single evidence item compactly (eid + title + snippet prefix)."""
+    eid = item.get("eid", "?")
+    title = item.get("title", "")
+    snippet = (item.get("snippet") or item.get("claim") or "")[:80]
+    line = f"[{eid}] {title}"
+    if snippet:
+        line += f" — {snippet}"
+    return line
+
+
+def format_evidence_table(evidence: list[dict[str, Any]], max_items: int = 300) -> str:
+    """Format evidence items into a numbered reference table for prompts.
+
+    Args:
+        evidence: List of evidence items
+        max_items: Maximum items to format (default 300, prevents hang on huge tables)
+    """
+    if not evidence:
+        return "(no evidence available)"
+    if len(evidence) > max_items:
+        import sys
+        print(f"[WARN] format_evidence_table: truncating {len(evidence)} items to {max_items}", file=sys.stderr)
+        evidence = evidence[:max_items]
+    return "\n\n".join(_format_evidence_item_full(item) for item in evidence)
+
+
+def format_evidence_compact(evidence: list[dict[str, Any]]) -> str:
+    """Format evidence items compactly — eid + title + short snippet only.
+
+    ~3-4x smaller than full format. Use for nodes that need awareness
+    of available evidence but not detailed claim/URL/content fields.
+    """
+    if not evidence:
+        return "(no evidence available)"
+    return "\n".join(_format_evidence_item_compact(item) for item in evidence)
+
+
+def format_evidence_split(
+    evidence: list[dict[str, Any]],
+    cited_eids: set[str],
+) -> str:
+    """Two-tier evidence formatting: full detail for cited, compact for uncited.
+
+    This saves ~60% tokens compared to full-detail for all items, while still
+    letting review nodes verify cited evidence in depth and spot uncited items
+    that should have been referenced.
+    """
+    if not evidence:
+        return "(no evidence available)"
+    cited_lines: list[str] = []
+    uncited_lines: list[str] = []
+    for item in evidence:
+        eid = item.get("eid", "")
+        if eid in cited_eids:
+            cited_lines.append(_format_evidence_item_full(item))
+        else:
+            uncited_lines.append(_format_evidence_item_compact(item))
+    parts: list[str] = []
+    if cited_lines:
+        parts.append("### Cited Evidence (full detail)\n" + "\n\n".join(cited_lines))
+    if uncited_lines:
+        parts.append("### Uncited Evidence (available for coverage)\n" + "\n".join(uncited_lines))
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# JSON extraction from LLM responses (shared by finalizer + meta_planner)
+# ---------------------------------------------------------------------------
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?\s*```", re.DOTALL)
+_THINK_TAG_RE = re.compile(r"<think(?:ing)?>\s*.*?\s*</think(?:ing)?>", re.DOTALL)
+
+
+def extract_json_from_response(text: str) -> str:
+    """Extract JSON from LLM response, stripping code fences and <think> tags."""
+    m = _JSON_FENCE_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    # Handle truncated code fence (opening ``` without closing)
+    open_fence = re.search(r"```(?:json)?\s*\n?", text)
+    if open_fence:
+        text = text[open_fence.end():]
+    text = _THINK_TAG_RE.sub("", text).strip()
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Report text helpers (shared by analyst, planner, reviewer)
+# ---------------------------------------------------------------------------
+
+
+def build_all_reports_text(state: dict[str, Any]) -> str:
+    """Build combined report text from the reports list."""
+    parts = []
+    for r in state.get("reports", []):
+        name = r.get("perspective", "Report")
+        text = r.get("text", "")
+        parts.append(f"## {name} Report\n{text}")
+    return "\n\n".join(parts)
+
+
+def extract_agent_text(messages: list, min_length: int = 200) -> str:
+    """Extract the final substantial text from a ReAct agent's message history.
+
+    Walks backwards through messages to find the last AI message
+    longer than min_length characters.
+    """
+    for msg in reversed(messages):
+        content = getattr(msg, "content", "")
+        if isinstance(content, list):
+            parts = [
+                b.get("text", "") if isinstance(b, dict) else str(b)
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            content = "\n".join(parts)
+        if isinstance(content, str) and len(content) > min_length:
+            return content
+    # Fallback: return last message's content regardless of length
+    if messages:
+        return extract_text_from_response(getattr(messages[-1], "content", ""))
+    return ""
 
 
 def build_messages(system: str, user: str) -> list:
-    """Build message list with system prompt merged into user message.
+    """Build message list with system prompt merged into a single HumanMessage.
 
-    Some Claude proxy endpoints reject system as a string parameter.
-    This avoids the issue by embedding the system prompt in a <system> tag
-    within the user message.
+    Why not use SystemMessage? Some third-party Claude proxy endpoints reject
+    the `system` parameter when passed as a separate message. Embedding it
+    in a <system> XML tag within the user message works universally.
     """
     return [HumanMessage(content=f"<system>\n{system}\n</system>\n\n{user}")]

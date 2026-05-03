@@ -91,7 +91,8 @@ class GrokSearchAdapter:
 
     def _fallback_results(self, query: str, top_k: int) -> list[dict[str, str]]:
         tokens = set(query_tokens(query))
-        fallback = load_project_config().get("search", {}).get("fallback_sources", [])
+        search_cfg = load_project_config().get("search", {})
+        fallback = search_cfg.get("fallback_sources", [])
 
         def score(item: dict[str, str]) -> float:
             text = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
@@ -114,7 +115,12 @@ class GrokSearchAdapter:
             "model": self.model_id,
             "temperature": 0.0,
             "messages": [
-                {"role": "system", "content": "You are a web research assistant. Use your search tool to find real, current results. Respond with strict JSON only, no markdown."},
+                {"role": "system", "content": (
+                    "You are a research assistant. Use your search tool to find real, current results. "
+                    "Prioritize academic papers, technical documentation, official reports, and research blogs. "
+                    "Exclude celebrity news, entertainment, social media gossip, and unrelated trending content. "
+                    "Respond with strict JSON only, no markdown."
+                )},
                 {"role": "user", "content": prompt},
             ],
             "tools": [{"type": "web_search"}],

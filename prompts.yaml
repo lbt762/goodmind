@@ -6,6 +6,110 @@
 # ============================================================
 
 prompts:
+  # -- Ingest: Foundation Query Generation --
+  foundation_query_generation: |
+    Generate 8-12 diverse search queries to build a knowledge base for this research topic.
+
+    Topic: {topic}
+    Constraints: {constraints}
+    Research direction:
+    {direction}
+
+    Generate queries that cover different aspects of the topic: core concepts,
+    key techniques, benchmarks, comparisons, practical challenges, and recent advances.
+    Each query should be a real web search string. One query per line.
+    No numbering, no bullets, no explanation.
+
+  # -- Stage 0: Meta-Planner --
+  meta_planner: |
+    Determine the best research perspectives for the topic below.
+
+    Topic: {topic}
+    Constraints: {constraints}
+
+    Domain search keywords (from user configuration):
+    {query_guidance}
+
+    Available model capabilities (0-100 score):
+    {capability_rankings}
+
+    YOUR TASK:
+    1. Analyze the topic and determine {min_perspectives}-{max_perspectives} distinct
+       research perspectives. Each perspective investigates a DIFFERENT angle
+       of the topic, but perspectives should have meaningful INTERFACES between them
+       (see INTERACTION DESIGN below).
+    2. For each perspective, assign capability requirements as weighted scores
+       (weights must sum to ~1.0). Available capabilities:
+       reasoning, structured_output, speed, long_context, creativity,
+       cost_efficiency, realtime, grounding.
+    3. Determine at least {min_review_angles} review angles that will critically
+       examine the research from different quality dimensions.
+    4. Identify expected INTERACTION POINTS between perspectives (see below).
+
+    PERSPECTIVE RULES:
+    - Each perspective must have a specific, descriptive Chinese name that reflects
+      its unique research angle — not generic labels like "Technical Analysis".
+      GOOD: "[主题关键技术]的实现机制", "[主题]的挑战与解决方案"
+      BAD: "Technical Analysis", "General Overview"
+    - Each perspective's PRIMARY search scope should be distinct — do not duplicate
+      the same literature search across perspectives.
+    - query_guidance must be specific and actionable — include concrete
+      names, system names, author names, benchmark names, technique acronyms.
+    - Each perspective runs independently — they cannot share intermediate
+      results. Plan perspectives so they are self-contained in their research.
+    - Only create perspectives where sufficient web-searchable evidence exists.
+      Do NOT create perspectives for hypothetical aspects, internal company data,
+      or paywalled research that search engines cannot reach.
+
+    INTERACTION DESIGN (critical for final report quality):
+    After defining perspectives, think about how they CONNECT. The most valuable
+    insights in the final report will come from CROSS-PERSPECTIVE SYNTHESIS —
+    findings that emerge only when multiple perspectives are analyzed together.
+    Design perspectives so they have meaningful interaction points:
+    - SHARED DECISIONS: Two perspectives may independently analyze options that
+      affect each other (e.g., data format choice affects both storage and query)
+    - INPUT-OUTPUT CHAINS: One perspective's recommended output becomes another's
+      input constraint (e.g., alignment quality bounds downstream model accuracy)
+    - COMPETING RESOURCE CLAIMS: Two perspectives may need the same scarce
+      resource (e.g., human annotation budget, shared training data)
+    - ASSUMPTION CONFLICTS: One perspective may assume X while another assumes
+      not-X — the final report must resolve this
+    List these expected interactions in the "interactions" field.
+
+    REVIEW ANGLE RULES:
+    - Reviews should challenge the research from different angles
+    - At least one review should focus on evidence quality/accuracy
+    - At least one review should focus on completeness/coverage
+
+    Output ONLY this JSON:
+    ```json
+    {{
+      "perspectives": [
+        {{
+          "name": "视角名称（具体到研究主题）",
+          "description": "这个视角要调查什么",
+          "focus": "具体关注的子问题",
+          "query_guidance": "具体的搜索关键词和来源/系统名称，越具体越好",
+          "requirements": {{"reasoning": 0.6, "long_context": 0.3, "creativity": 0.1}}
+        }}
+      ],
+      "interactions": [
+        {{
+          "between": ["视角A名称", "视角B名称"],
+          "type": "SHARED_DECISION | INPUT_OUTPUT | COMPETING_RESOURCE | ASSUMPTION_CONFLICT",
+          "description": "这两个视角之间预期的交互点，以及为什么交叉分析会产生新洞察"
+        }}
+      ],
+      "review_angles": [
+        {{
+          "name": "评审角度名称",
+          "focus": "评审关注什么",
+          "requirements": {{"reasoning": 0.7, "creativity": 0.3}}
+        }}
+      ]
+    }}
+    ```
+
   # -- Stage 1: Query Generation --
   query_system: |
     You are a search query specialist for academic and technical research.
@@ -104,7 +208,7 @@ prompts:
 
     Rules:
     - Cite evidence by its [E###] ID from the list above — do NOT invent new IDs
-    - Every factual claim MUST have at least one [E###] citation
+    - Cite [E###] for external research claims. Your own analysis and reasoning need no citation.
     - If a claim is not supported by any evidence item, mark it as [UNVERIFIED]
     - Do NOT fabricate statistics — if the evidence doesn't report a number, say "not reported"
 
@@ -113,7 +217,7 @@ prompts:
     - At least 1500 words total — reports under 1500 words WILL be rejected
       and sent back for augmentation, wasting time and tokens
     - At least 4 distinct [E###] citations from the evidence table
-    - At least 5 EVIDENCE_ITEM entries (existing or newly discovered)
+    - At least 3 EVIDENCE_ITEM entries (existing or newly discovered)
     - Both Part 1 and Part 2 headings must be present with substantive content
     - Each Part must contain at least 600 words of analysis, not bullet lists
     A report that fails any of these will be flagged as thin and sent back for augmentation.
@@ -159,7 +263,7 @@ prompts:
 
     CITATION RULES:
     - The evidence above has stable IDs like [E001], [E002]. Cite them inline.
-    - Every factual claim MUST reference an [E###] ID from the evidence list
+    - Cite [E###] for external research claims. Your own analysis needs no citation.
     - If a claim has no matching evidence, mark it [UNVERIFIED]
     - Do NOT fabricate statistics or paper references
     - Prefer citing evidence tagged [REACHABLE]
@@ -173,24 +277,63 @@ prompts:
 
     EVIDENCE_ITEM: claim="<claim>" | source="<paper name>" | url="<url>" | metric="<benchmark: metric = value>" | confidence=<HIGH|MEDIUM|LOW>
 
+  # -- Stage 2b: Perspective Report (v2, used by meta-planner pipeline) --
+  report_v2: |
+    You are investigating the perspective: {perspective_name}
+    Description: {perspective_description}
+    Focus area: {perspective_focus}
+
+    Research topic: {topic}
+    Constraints: {constraints}
+    Research direction:
+    {direction}
+
+    Evidence sources:
+    {sources_json}
+
+    Prior knowledge (from knowledge base):
+    {rag_knowledge}
+
+    Write a thorough research report in Markdown for your assigned perspective.
+
+    ANALYSIS APPROACH:
+    - Lead with YOUR reasoning and interpretation. Evidence supports your argument, not the other way around.
+    - Synthesize across sources — compare, contrast, identify patterns. Do not summarize sources one by one.
+    - State your own conclusions clearly, then cite supporting evidence with [E###] IDs.
+    - When sources conflict, analyze WHY and state which you find more convincing and why.
+    - Mark claims without evidence support as [UNVERIFIED]. Do NOT fabricate statistics.
+
+    CITATION RULES:
+    - Cite [E###] for external research claims. Your own analysis and reasoning need no citation.
+    - Only cite IDs from the evidence list above — do not invent new IDs.
+    - Prefer evidence tagged [REACHABLE] (confirmed URLs).
+
+    DEPTH REQUIREMENTS:
+    - TARGET LENGTH: 3000+ words of substantive analysis (not bullet lists).
+      You are the ONLY agent responsible for this perspective — no downstream step
+      will deepen your work. If you write a shallow overview, the final report will
+      be shallow on this topic. Go deep: specific algorithms, concrete parameters,
+      quantitative comparisons, implementation trade-offs, failure modes.
+    - At least 6 distinct [E###] citations from the evidence table, each with
+      specific data points extracted (not just "as shown in [E###]")
+    - For each major claim, include: the mechanism (HOW it works), the evidence
+      (benchmark/metric from [E###]), the limitation (when it fails), and your
+      judgment (whether it applies to our specific constraints)
+    - Reports under 2000 words will be flagged as thin and sent back for augmentation
+
+    NEW EVIDENCE DISCOVERY:
+    If you have access to a web_search tool, use it to find additional sources beyond the evidence table.
+    For every new discovery, output:
+    EVIDENCE_ITEM: claim="<specific finding>" | source="<paper/system name>" | url="<real URL>" | metric="<benchmark: metric = value>" | confidence=<HIGH|MEDIUM|LOW>
+
   # -- Stage 4: Deep Analysis --
   deep_analysis: |
     Topic: {topic}
     Constraints: {constraints}
 
-    Below are research reports from four different perspectives.
+    Below are research reports from multiple perspectives.
 
-    ## Engineering Report
-    {engineering_report}
-
-    ## Product Report
-    {product_report}
-
-    ## Trend Report
-    {trend_report}
-
-    ## Risk Report
-    {risk_report}
+    {all_reports}
 
     ## Memory Hits
     {memory_hits_json}
@@ -198,18 +341,66 @@ prompts:
     ## Evidence Table (cite by ID)
     {evidence_table}
 
-    DO NOT SUMMARIZE THE BRIEFS. They are already summaries. Instead, cross-reference them.
+    ## Expected Perspective Interactions (from meta-planner)
+    The following interaction points were identified during research planning.
+    Use them as starting points for your cross-perspective synthesis (Part 2):
+    {interactions}
 
-    Produce a structured analysis covering:
-    {aspects}
+    DO NOT SUMMARIZE THE REPORTS. They are already summaries. Instead, cross-reference them
+    and generate insights that NO SINGLE REPORT could produce alone.
 
-    FORMAT: For each finding, use this structure:
+    Your job has THREE parts:
+
+    PART 1 — CROSS-REFERENCE ANALYSIS (structured findings):
+    For each finding, use this structure:
     ### [CONTRADICTION|CONVERGENCE|GAP|MODIFICATION|KILL] Title
     - **Claim**: the specific claim
     - **For**: which report(s) support it + evidence ID(s)
     - **Against**: which report(s) contradict it + evidence ID(s)
     - **Verdict**: your judgment with reasoning
     - **Action**: what to do about it
+
+    PART 2 — CROSS-PERSPECTIVE SYNTHESIS (this is the core value of multi-agent research):
+    Write a section called "## Cross-Perspective Insights".
+    This is where you generate NEW understanding that emerges ONLY from reading multiple
+    reports together. Each insight must explicitly name which 2+ perspectives it bridges.
+
+    START with the "Expected Perspective Interactions" listed above — the meta-planner
+    identified these when designing the research plan. For each interaction, check whether
+    the reports confirm, contradict, or deepen it. Then look for ADDITIONAL interactions
+    the meta-planner did NOT anticipate.
+
+    Look for these patterns:
+    a) HIDDEN COUPLING: Perspective A proposes X, Perspective B proposes Y, but X and Y
+       have a dependency neither report noticed (e.g., UCR granularity affects both CDM
+       accuracy AND career vector resolution — a trade-off invisible from either side alone)
+    b) CONSTRAINT PROPAGATION: A design choice in one perspective constrains or enables
+       options in another (e.g., if the alignment method produces probabilistic mappings,
+       the CDM must handle fuzzy concept membership, not binary)
+    c) SHARED BOTTLENECK: Multiple perspectives independently hit the same underlying
+       obstacle (e.g., all rely on "shared courses as anchors" — what if anchor coverage
+       is only 15%? This risk compounds across all perspectives)
+    d) EMERGENT ARCHITECTURE: Combining insights from multiple reports reveals a system
+       structure that none proposed individually
+    e) SEQUENCING DEPENDENCIES: The implementation order matters because perspective A's
+       output is perspective B's input — identify the critical path
+
+    For each cross-perspective insight, write 300+ words of analysis explaining:
+    - Which perspectives it bridges and what each one sees independently
+    - What NEW understanding emerges from the intersection
+    - The concrete implication for the final recommendation
+
+    PART 3 — DEPTH AMPLIFICATION:
+    Write a section called "## Depth Amplification".
+    For each perspective report, identify its DEEPEST and most valuable insights — the
+    specific technical details, quantitative findings, and novel arguments that must be
+    preserved verbatim in the final draft. Quote or paraphrase the key passages.
+    Then identify where each report is SHALLOW and should have gone deeper. For each
+    shallow area, use the evidence table to ADD depth: extract specific numbers, metrics,
+    algorithms, and trade-offs that the report mentioned but didn't elaborate on.
+
+    Produce a structured analysis covering:
+    {aspects}
 
   # -- Stage 5: Draft Plan --
   draft: |
@@ -219,23 +410,14 @@ prompts:
     Research direction:
     {direction}
 
-    Top sources:
-    {sources_json}
-
     Memory hits:
     {memory_hits_json}
 
     Deep analysis:
     {deep_analysis}
 
-    Engineering report:
-    {engineering_report}
-
-    Product report:
-    {product_report}
-
-    Risk report:
-    {risk_report}
+    All perspective reports:
+    {all_reports}
 
     Evidence table (cite by ID when making claims):
     {evidence_table}
@@ -244,8 +426,35 @@ prompts:
 
     Write a comprehensive research report draft on the topic above.
     Your report should be a deep, expert-level analysis — not a surface-level overview.
-    TARGET LENGTH: 3000+ words. Each major section should be 500+ words of analysis.
+    TARGET LENGTH: 5000+ words. Each major section should be 800+ words of analysis.
     Short, bullet-point-heavy drafts produce poor final reports — write in detailed prose.
+
+    CRITICAL — DEPTH PRESERVATION RULE:
+    The perspective reports above contain deep specialized analysis. Your job is to
+    INTEGRATE them into a coherent structure while PRESERVING their depth. Do NOT
+    compress, summarize, or "overview-ify" the reports. If a report spends 500 words
+    analyzing a specific algorithm's trade-offs, your draft should preserve that depth
+    (rewrite for flow, but keep the specifics). Think of yourself as an EDITOR
+    assembling chapters, not an AUTHOR rewriting from scratch.
+
+    CROSS-PERSPECTIVE INSIGHTS — THE HIGHEST-VALUE CONTENT:
+    The deep analysis above contains a "Cross-Perspective Insights" section with findings
+    that emerge ONLY from combining multiple perspectives. These are the most valuable
+    parts of the entire research — they represent understanding that no single expert
+    could produce alone. You MUST:
+    - Weave each cross-perspective insight into the relevant section of your draft
+    - Give these insights prominent placement (not buried in footnotes)
+    - Use them to structure your argument: they reveal hidden couplings, shared
+      bottlenecks, and sequencing constraints that should shape your recommendations
+    - When a cross-perspective insight reveals a trade-off or dependency between two
+      topics, discuss BOTH sides together in the same section rather than separating
+      them into isolated treatments
+
+    ANTI-SHALLOW CHECKLIST:
+    - Every technical claim must include: mechanism, evidence, limitation
+    - No "X is important" without explaining WHY and HOW
+    - No listing technologies without comparing them (which is better, when, why)
+    - Concrete numbers from evidence table, not vague "significant improvement"
 
     STRUCTURE REQUIREMENTS:
     - Organize the report into logical sections that naturally follow from the
@@ -259,19 +468,11 @@ prompts:
     EVIDENCE UTILIZATION REQUIREMENT:
     The deep analysis above may contain a SECTION_ALLOCATION table assigning
     each evidence ID to a primary output section. If present, FOLLOW THIS PLAN:
-    - Each section MUST cite ALL evidence IDs assigned to it as primary
+    - Each section should cite assigned EIDs that genuinely support its analysis
     - Shared foundation EIDs may be cited across sections
     - If an assigned EID is truly irrelevant, move it to another section
 
-    TARGET: cite at least 75% of all evidence IDs in the final draft.
-
-    CITATION DENSITY FLOOR (MANDATORY):
-    - If a SECTION_ALLOCATION exists, each section must cite at least 80% of
-      its assigned primary EIDs.
-    - The draft should already contain the vast majority of citations — the
-      finalizer should NOT need to "rescue" uncited evidence.
-    - After writing each section, COUNT the EIDs you cited vs the EIDs assigned.
-      If you are below 80%, go back and integrate the missing ones.
+    TARGET: cite relevant evidence. Never force-cite irrelevant sources to increase density.
 
     CITE-OR-EXCLUDE ACCOUNTABILITY (MANDATORY):
     At the end of your draft, add an "## Evidence Accountability" section:
@@ -288,11 +489,10 @@ prompts:
       evidence — actively ensure they cite DIFFERENT EIDs
 
     QUALITY REQUIREMENTS:
-    - Every factual claim MUST cite a specific [E###] evidence ID
-    - Every recommendation MUST cite a specific benchmark result (paper + metric + number)
-    - Recommendations that cannot cite a specific measured outcome should be marked [SPECULATIVE]
+    - Cite [E###] for external research claims. Your own analysis and engineering judgment need no citation.
     - Prefer FEWER, DEEPER insights over many shallow ones
     - Do NOT invent statistics or paper references
+    - The report should read as YOUR reasoned opinion backed by evidence, not a citation dump.
 
     {safety_requirement}
 
@@ -306,30 +506,38 @@ prompts:
     ## Evidence Table (cite by ID)
     {evidence_table}
 
+    ## Citation Relevance Check (automated NLI analysis)
+    {low_relevance_citations}
+
     SELF-CRITIQUE CHECKLIST:
-    1. SECTION EVIDENCE DISJOINTNESS (CRITICAL): For each pair of sections, check
+    1. CROSS-PERSPECTIVE INSIGHTS PRESERVED: The draft should contain insights that
+       bridge multiple research perspectives (hidden couplings, shared bottlenecks,
+       sequencing dependencies). These are the HIGHEST-VALUE content. If any were
+       present in the deep analysis but missing or diluted in the draft, RESTORE them
+       with full depth. Do NOT flatten cross-perspective trade-offs into generic statements.
+    2. SECTION EVIDENCE DISJOINTNESS (CRITICAL): For each pair of sections, check
        whether they share the same evidence citations. If two sections cite mostly the
        same EIDs, REDISTRIBUTE: move shared citations to the section where they best
        fit and replace them in the other section with different EIDs from the evidence
        table. Pay special attention to sections covering related topics — these tend
        to converge on the same sources.
-    2. [UNVERIFIED] REDUCTION: Scan the evidence table for each claim currently marked
+    3. [UNVERIFIED] REDUCTION: Scan the evidence table for each claim currently marked
        [UNVERIFIED]. If a matching evidence item exists (by URL, title, or snippet), replace
        [UNVERIFIED] with the correct [E###] citation. Target: ≤3 [UNVERIFIED] markers total.
-    3. UNCITABLE SOURCE CHECK: Are any items tagged [UNCITABLE] cited for quantitative
+    4. UNCITABLE SOURCE CHECK: Are any items tagged [UNCITABLE] cited for quantitative
        claims? Replace with peer-reviewed [CITABLE] citations. [UNCITABLE] sources may
        only provide contextual background, never benchmark numbers.
-    4. SECTION_ALLOCATION COMPLIANCE: If the deep analysis contains a SECTION_ALLOCATION table,
+    5. SECTION_ALLOCATION COMPLIANCE: If the deep analysis contains a SECTION_ALLOCATION table,
        check compliance. Is each section citing ONLY its assigned primary EIDs?
-    5. EVIDENCE ACCOUNTABILITY APPENDIX: The draft MUST end with an "Evidence Accountability"
+    6. EVIDENCE ACCOUNTABILITY APPENDIX: The draft MUST end with an "Evidence Accountability"
        appendix listing every EID as CITED (with section name) or EXCLUDED (with reason).
        If this appendix is missing, ADD IT.
-    6. Which claims lack evidence IDs? Either add the correct [E###] reference or remove the claim.
-    7. DEPTH CHECK: Does each empirical finding include benchmark name, dataset, metric, and
+    7. Which claims lack evidence IDs? Either add the correct [E###] reference or remove the claim.
+    8. DEPTH CHECK: Does each empirical finding include benchmark name, dataset, metric, and
        exact improvement number? If not, look for these details in the evidence table.
-    8. CITATION DENSITY CHECK: Count the total [E###] IDs cited in the draft vs the total
-       EIDs in the evidence table. If the draft cites fewer than 75% of all available EIDs,
-       find sections where uncited EIDs can be naturally integrated.
+    9. CITATION RELEVANCE CHECK: Review the NLI analysis above. For each LOW-relevance
+       citation listed, either remove it or replace it with a more relevant evidence ID.
+       Never force-cite to increase count.
 
     OUTPUT: Write the complete revised draft (not just the changes). Preserve the overall
     structure but fix every issue you found. Mark any remaining unresolvable gaps as [NEEDS DATA].
@@ -462,6 +670,46 @@ prompts:
     - Which single finding is most impactful and why?
     - What gaps remain that should be flagged for the reader?
 
+  # -- Stage 7b: Review (v2, used by meta-planner pipeline) --
+  review_v2: |
+    Topic: {topic}
+
+    Review assignment: {review_name}
+    Focus: {review_focus}
+
+    Draft report to review:
+
+    {draft}
+
+    Verification report (from the verifier):
+    {verification_report}
+
+    Evidence table (verify citations against this):
+    {evidence_table}
+
+    You are an expert reviewer assigned to: {review_name}.
+    Your focus: {review_focus}.
+
+    Conduct a rigorous, adversarial review. For EACH major claim in the report:
+
+    1. EVIDENCE CHECK: Does the cited [E###] actually support the claim? Flag exaggerations,
+       misattributions, or phantom IDs not in the evidence table.
+    2. COUNTERARGUMENT: Name a published result, known limitation, or logical argument that
+       weakens or contradicts the claim. If none exists, say so.
+    3. MISSING PERSPECTIVE: What important viewpoints, caveats, or alternative approaches
+       are absent?
+
+    Also evaluate:
+    - Are conclusions justified by the evidence, or do they overreach?
+    - Does the report offer original analysis, or merely summarize sources?
+    - CROSS-PERSPECTIVE DEPTH: Does the report reveal insights that emerge from
+      combining multiple angles? Or does it treat each topic in isolation? Flag
+      sections that read as "perspective summaries stitched together" without
+      analyzing the interactions between them (e.g., trade-offs, dependencies,
+      shared bottlenecks across different technical areas).
+    - What are the most actionable recommendations, and are they realistic?
+    - What gaps remain that should be flagged for the reader?
+
   # -- Stage 8: Finalize --
   finalize: |
     Return JSON only. Follow this schema exactly.
@@ -490,9 +738,6 @@ prompts:
     Evidence table (structured evidence from search + reports):
     {evidence_table}
 
-    Candidate sources (must keep >=3):
-    {sources_json}
-
     CONTENT RULES:
     - You are converting the draft into JSON, NOT summarizing it.
     - Transfer the draft's FULL analysis. Keep ALL details: numbers, benchmarks,
@@ -502,9 +747,7 @@ prompts:
 
     CITATION RULES:
     - PRESERVE every [E###] reference from the draft. Do NOT drop citations.
-    - Every factual claim MUST reference an evidence ID [E###].
-    - Cite at least 70% of evidence IDs. Each section must cite at least 2
-      UNIQUE evidence IDs not shared with other sections.
+    - Do NOT add citations that were not in the draft.
     - Do NOT write a "Sources" section — sources are generated programmatically.
     - Evidence tagged [UNCITABLE] MUST NOT be cited for quantitative claims.
 
@@ -569,7 +812,7 @@ prompts:
        "rationale" >= 50 chars
     5. sources: at least 3 items (or leave empty — programmatic fill)
     6. research_question: >= 20 characters
-    7. All [E###] citations from draft preserved
+    7. All [E###] citations from draft preserved (do not add new ones for density)
 
     Return ONLY the JSON object. No explanation, no markdown outside the JSON.
 
@@ -631,9 +874,6 @@ prompts:
 
     Draft (use this as content source):
     {draft}
-
-    Candidate sources (must keep >=3):
-    {sources_json}
 
     COMMON FIXES:
     - "string_too_short" on sections.*.content → content must be >= 800 characters.

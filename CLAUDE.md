@@ -4,135 +4,112 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Multi-agent research planner that orchestrates GPT, Gemini, Claude, and Grok models via LangGraph to produce structured, schema-validated research plans. All nodes are named by **role** (not model), with model assignment configured in `src/roles.py`.
+GoodMind — 基于 LangGraph 的通用多模型研究管线。meta-planner 动态规划研究视角，标签系统自动匹配最佳模型，生成 schema 校验的结构化研究报告。
 
 ## Running
 
 ```bash
 source .venv/Scripts/activate   # Windows Git Bash
 pip install -r requirements.txt
-python main.py
+python main.py                  # Full pipeline
+python main.py --resume [RUN_ID] --from <node>  # Resume from a previous run
+python server.py                # HTTP API mode
+python configure.py             # Interactive research topic setup
+python ingest.py --seed         # Seed RAG knowledge base
 ```
 
-Requires `.env` with at least `OPENAI_API_KEY` + `OPENAI_BASE_URL` and one search adapter key (`BING_API_KEY`, `SEARCH_ENDPOINT`, or `GROK_API_KEY`). Copy `.env.example` for reference.
+Resume nodes: `report_depth_gate` `memory` `deep_analysis` `draft` `self_refine` `verify` `chain_check` `reviews` `finalize` `coverage_audit` `markdown`.
+
+Requires `.env` with at least `OPENAI_API_KEY` + `OPENAI_BASE_URL` and one search adapter key.
 
 ## Architecture
 
-LangGraph `StateGraph` pipeline with parallel fan-out/fan-in stages:
-
 ```
-START ──┬── engineering_query ──┐
-        ├── product_query ──────┤  (4-way parallel)
-        ├── trend_query ────────┤
-        └── risk_query ─────────┤
-                                search → url_verify ──┬── engineering_report ──┐
-                                                      ├── product_report ─────┤  (4-way parallel)
-                                                      ├── trend_report ───────┤
-                                                      └── risk_report ────────┤
-                                                                              report_depth_gate ─┬→ memory → deep_analysis
-                                                                                                 └→ report_augment ─┘ (conditional: thin reports)
-                                                                                → draft → self_refine → verify
-                                                                                  ──┬── review_technical ─┐
-                                                                                    └── review_product ───┤  (2-way parallel)
-                                                                                                          finalize → coverage_audit → markdown → END
+START → meta_planner (LLM decides N perspectives + M review angles)
+      → [Send ×N] generate_query (independent checkpoint per perspective)
+      → search (shared) → url_verify
+      → [Send ×N] write_report (ReAct agent with tools, independent checkpoint)
+      → depth_gate ─┬→ augment loop
+                    └→ memory → deep_analysis (ReAct agent) → draft → self_refine
+      → verify (ReAct agent) → chain_check
+      → [Send ×M] run_review (independent checkpoint per angle)
+      → review_sync → finalize → coverage_audit → markdown → END
 ```
-
-### Configuration Layers (edit order for new research topics)
-
-| Layer | File | Purpose |
-|-------|------|---------|
-| API keys & model IDs | `.env` | LLM connection info |
-| Role → model mapping | `src/roles.py` | Which provider runs which role |
-| **All domain content + prompt templates** | `project.yaml` | Single source of truth for prompts, specs, search config |
-| Output schema | `src/models.py` | Pydantic v2 `ResearchPlan` — drives what the finalizer outputs |
 
 ### Key Design Decisions
 
-- **Prompt consolidation**: ALL prompt templates live in `project.yaml` under the `prompts:` section using `{var}` placeholders. Python agent files only load templates via `get_prompt(name)` and fill variables. Never hardcode prompt text in Python.
-- **Schema drives depth**: The `ResearchPlan` fields in `models.py` directly determine what content the LLM produces. Adding a field to the schema (with `min_length` constraints) forces the LLM to generate that content. Removing a field eliminates filler.
-- **Manual JSON extraction in finalizer**: The finalizer does NOT use `with_structured_output()` because thinking models wrap JSON in markdown code fences. Instead it uses raw `ainvoke()` → `_extract_text()` → `_extract_json()` (strips ```json fences and `<think>` tags) → `model_validate_json()`.
-- **Provider fallback**: Unconfigured providers (no env vars) automatically fall back to GPT. Only GPT is required.
-- **`_CLEAN_HEADERS`**: All `ChatOpenAI` instances override `X-Stainless-*` headers because third-party OpenAI-compatible proxies block the SDK's fingerprint headers.
+- **RunnableConfig injection**: all nodes `(state, config: RunnableConfig)`. Graph built once, reused.
+- **Tag-based model routing**: `providers.json` + `ProviderRegistry.match(needs)`. GPT fallback.
+- **Send fan-out**: query/report/review use LangGraph Send API for per-instance checkpoint + retry.
+- **ReAct agents**: write_report, verify, deep_analysis use `create_react_agent` with shared tools.
+- **Programmatic finalizer**: draft parsed by code into JSON sections. LLM only generates short metadata.
+- **Prompt consolidation**: all templates in `prompts.yaml` with `{var}` placeholders.
 
-### Model Roles
+## Provider System
 
-| Role | Default Provider | Fallback |
-|------|-----------------|----------|
-| Engineering Query | Claude | GPT |
-| Product Query | Gemini | GPT |
-| Trend Query | Grok | GPT |
-| Risk Query | GPT | — |
-| Engineering Report | Claude + web_search | GPT |
-| Product Report | Gemini | GPT |
-| Trend Report | Grok | GPT |
-| Risk Report | Claude + web_search | GPT |
-| Deep Analyst | Claude thinking | GPT |
-| Planner | Claude | GPT |
-| Technical Reviewer | Claude thinking | GPT |
-| Product Reviewer | Gemini | GPT |
-| Self-Refiner | GPT | — |
-| Verifier | GPT | — |
-| Finalizer | GPT | — |
-| Markdown Writer | Gemini | fallback formatter |
+`providers.json` defines models with 8-dimensional capability scores (0-100):
+- `reasoning` — deep reasoning, logic chains, contradiction detection
+- `structured_output` — JSON schema compliance, format stability
+- `speed` — response speed, throughput
+- `long_context` — long text processing capability
+- `creativity` — synthesis innovation, perspective diversity
+- `cost_efficiency` — price/performance ratio
+- `realtime` — real-time information access
+- `grounding` — factual accuracy, citation quality
 
-## Key Files
+**Model matching**: Each stage declares requirements as `{capability: weight}`. `ProviderRegistry.match()` computes weighted scores and selects the best available model. Meta-planner can specify different requirements per perspective for automatic model assignment.
 
-| File | What it does |
-|------|-------------|
-| `project.yaml` | **All prompts** (system + user templates), role configs, spec templates, search config, fallback sources |
-| `src/project.py` | YAML loader with `get_prompt(name)`, `get_role_config(role)`, `get_spec_config(spec)` |
-| `src/models.py` | Pydantic v2 output schema (`ResearchPlan` + nested models) |
-| `src/roles.py` | `ROLE_MAP` dict + `get_llm(providers, role)` |
-| `src/graph.py` | `StateGraph` definition, `build_graph()`, node wiring, `PipelineState` TypedDict |
-| `src/agents/providers.py` | `build_providers()` → `Providers(gpt, gemini, claude, claude_thinking, claude_websearch, grok)` dataclass |
-| `src/agents/finalizer.py` | JSON extraction from thinking models (`_extract_text`, `_extract_json`), 2-attempt validation |
-| `main.py` | Entry point with `astream(stream_mode="updates")` and `InMemorySaver` checkpointing |
+**Extends inheritance**: Models can inherit config via `"extends": "parent_model"` to avoid repeating `api_key_env`, `base_url_env`, etc.
 
-## Changing the Research Topic
+**Reliability tracking**: `src/experience.py` records success/failure per provider. Consecutive failures temporarily reduce reliability weight in matching.
 
-1. Edit `project.yaml` — topic, constraints, role system prompts, prompt templates, spec focus areas, search queries, fallback sources
-2. Edit `src/models.py` — reshape `ResearchPlan` fields to match what you want in the output
-3. Optionally edit `src/roles.py` — reassign providers per role
-4. Run `python main.py`
+## Configuration Files
 
-No Python agent code changes needed for topic changes — all domain content flows from `project.yaml` + `models.py`.
+- `providers.json` — model definitions + capability scores + stage requirements
+- `project.yaml` — research domain config (topic, constraints, query_guidance)
+- `prompts.yaml` — all prompt templates (infrastructure, domain-agnostic)
+- `.env` — API keys and model overrides
+
+Switch research domains via `project.yaml` without touching `prompts.yaml`.
+
+## Development Commands
+
+```bash
+# Multi-project workspace management
+python workspace.py list              # List all projects
+python workspace.py switch <name>     # Switch active project
+python workspace.py create <name>     # Create new project
+
+# RAG knowledge base
+python ingest.py --seed               # Auto-seed from project.yaml
+python ingest.py --search "keywords"  # Search and ingest
+python ingest.py --text "content"     # Manual text ingest
+python ingest.py --file notes.md      # Ingest file
+python ingest.py --dir ./papers/      # Ingest directory
+python ingest.py --query "test" --top-k 5  # Test retrieval
+python ingest.py --stats              # Show statistics
+
+# Debugging
+python view_model_logs.py             # View model selection logs
+```
+
+Run logs are stored in `runs/run-<timestamp>/` (or `projects/<name>/runs/` for multi-project setups).
 
 ## Known Constraints
 
-- **Windows GBK encoding**: Use `[OK]` instead of Unicode symbols (✓) in console output
-- **httpx.Timeout**: Use `httpx.Timeout(seconds)` with a single positional arg, not keyword-only
-- **Thinking models**: `claude-opus-4-6-thinking` wraps JSON in ```json fences — handled by `_extract_json` in finalizer
-- **`except ... as e`**: Python 3 deletes the variable after the except block exits (PEP 3110) — save to a separate variable inside the block
+- **Windows GBK**: use `[OK]` not Unicode symbols in console output
+- **Thinking models**: wrap JSON in ```json fences — handled by `extract_json_from_response`
+- **Third-party proxies**: `_CLEAN_HEADERS` overrides `X-Stainless-*` headers
+- **Claude proxy auth**: Bearer token via `default_headers`, not SDK's native `x-api-key`
 
-## Iteration Priorities
+## Quality Priorities
 
-When iterating on pipeline quality, focus on these priorities **in this order**:
-
-1. **Accuracy** — Are claims grounded in real evidence? Are citations valid? Are statistics non-fabricated?
-2. **Evidence quality** — Do evidence items have real URLs, specific benchmarks, concrete metrics? Is self-referential meta-evidence eliminated?
-3. **Depth** — Are empirical findings specific (benchmark + dataset + metric + value)? Are recommendations novel and non-stale? Shallow research has no value.
-4. **Coverage** — Does the citation funnel preserve discovered sources? Are all report agents contributing evidence? Is evidence diverse across sections?
-5. **Speed** — **LAST priority. Never optimize for speed at the expense of quality.** Research pipelines exist to produce accurate, well-grounded output. A slower run with better evidence is always preferable.
-
-**Anti-patterns to avoid:**
-- Do NOT reduce thinking budget, simplify prompts, or skip stages to save time
-- Do NOT use speed metrics (duration, tokens/sec) as primary success criteria
-- Do NOT treat deprecation warnings as urgent if the feature works correctly
-- When analyzing run results, lead with quality metrics (self-ref ratio, evidence URLs, citation mapping, empirical depth), not timing
+**Accuracy → Evidence quality → Depth → Coverage → Speed** (speed is always last).
 
 ## Prompt Writing Rules
 
-When writing or updating prompts in `project.yaml`:
+1. **Context, not symptoms** — explain mechanism and desired behavior, not run history
+2. **Generic terminology** — don't hardcode section names; use "each output section"
+3. **Behavior, not metrics** — "cite unique evidence per section" not "Jaccard > 0.3"
+4. **Achievable constraints** — rules the LLM can follow, not metrics it can't compute
 
-1. **Include context, not just symptoms** — Don't say "X regressed" or "Run N had problem Y". The agent doesn't know our run history. Instead, explain WHAT mechanism was tried, WHY the problem occurs, and WHAT the desired behavior is. Example: BAD: "Run 10: arch vs timeline Jaccard=0.0" → GOOD: "When a pipeline produces multiple output sections, each section should cite a distinct set of evidence. A common failure mode is that structurally similar sections (e.g., implementation roadmap and architecture description) end up citing identical sources because they discuss related topics. The allocation must actively diversify."
-2. **Use generic terminology** — Don't hardcode section names like `architecture_approaches` or `timeline` in prompts. The LLM's actual output section names may differ. Use patterns like "each output section", "any pair of sections", "structurally similar sections". If listing examples, say "e.g., roadmap vs architecture" not "timeline MUST differ from architecture_approaches".
-3. **Explain the mechanism, not the metric** — Don't say "Jaccard distance must be >0.3". Instead describe the desired behavior: "each section should cite a mostly unique set of evidence IDs, with minimal overlap between any two sections."
-4. **Constraints should be achievable** — Don't set targets the LLM can't verify (like computing Jaccard distances). Instead give actionable rules: "no evidence ID should appear as a primary citation in more than one section."
-
-## RunLogger
-
-`RunLogger` creates `runs/<run-id>/` with:
-- `events.jsonl` — structured event log
-- `<stage>.txt` — raw agent output per stage
-- `failures/` — error snapshots
-- `final_plan.json` / `final_plan.md` — validated output

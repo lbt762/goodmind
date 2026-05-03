@@ -2,27 +2,118 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import asyncio
+from typing import Any
 
-if TYPE_CHECKING:
-    from src.graph import PipelineState
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
 
-from src.agents.base import make_simple_node
-from src.utils import format_evidence_table
+from src.agents.providers import get_registry
+from src.nodes.coverage_audit import _sample_citation_contexts
+from src.project import get_prompt, get_role_config
+from src.utils import build_messages, format_evidence_table
 
 
-def _state_mapper(state: "PipelineState") -> dict[str, str]:
-    return {
+_CFG = get_role_config("planner")
+
+_RELEVANCE_SYSTEM = (
+    "You judge whether a cited evidence source actually supports the claim that cites it. "
+    "Reply with exactly one word: RELEVANT, MISMATCHED, or WEAK.\n"
+    "- RELEVANT: the evidence directly supports the claim's subject matter.\n"
+    "- MISMATCHED: the evidence is from a different research domain and only shares "
+    "superficial keyword overlap (e.g., a cancer paper cited for an education concept).\n"
+    "- WEAK: the evidence is tangentially related but does not substantively support the claim."
+)
+
+
+async def _judge_one(llm: Any, sample: dict[str, str]) -> dict[str, Any]:
+    """Ask LLM to judge one citation's relevance."""
+    user_msg = (
+        f"Claim: {sample['citing_sentence'][:300]}\n"
+        f"Evidence title: {sample['evidence_title']}\n"
+        f"Evidence snippet: {sample['evidence_snippet'][:300]}"
+    )
+    try:
+        resp = await llm.ainvoke([
+            SystemMessage(content=_RELEVANCE_SYSTEM),
+            HumanMessage(content=user_msg),
+        ])
+        verdict = resp.content.strip().split()[0].upper()
+        if verdict not in ("RELEVANT", "MISMATCHED", "WEAK"):
+            verdict = "UNKNOWN"
+    except Exception:
+        verdict = "UNKNOWN"
+    return {**sample, "verdict": verdict}
+
+
+async def _check_citation_relevance(
+    draft: str, evidence_table: list[dict[str, Any]],
+) -> str:
+    """Use LLM to check all citations in draft, return summary of bad ones."""
+    samples = _sample_citation_contexts(draft, evidence_table, sample_size=100)
+    if not samples:
+        return ""
+
+    registry = get_registry()
+    llm = registry.get("gpt_nano") or registry.get("gpt_fast")
+
+    results = await asyncio.gather(*[_judge_one(llm, s) for s in samples])
+    bad = [r for r in results if r["verdict"] in ("MISMATCHED", "WEAK")]
+    if not bad:
+        return ""
+
+    lines = ["The following citations were flagged as problematic by automated review:"]
+    for r in bad:
+        tag = "DOMAIN MISMATCH" if r["verdict"] == "MISMATCHED" else "WEAK SUPPORT"
+        lines.append(
+            f"- [{r['eid']}] ({tag}) claim: \"{r['citing_sentence'][:80]}...\" "
+            f"| evidence: \"{r['evidence_title']}\" — consider removing or replacing"
+        )
+    return "\n".join(lines)
+
+
+async def self_refine_node(
+    state: dict[str, Any], config: RunnableConfig,
+) -> dict[str, Any]:
+    """One round of self-critique and revision on the draft."""
+    registry = get_registry()
+    llm = registry.get_for_stage("self_refine")
+
+    nli_feedback = await _check_citation_relevance(
+        state["draft"], state.get("evidence_table", []),
+    )
+    prompt = get_prompt("self_refine").format_map({
         "topic": state["topic"],
         "draft": state["draft"],
         "evidence_table": format_evidence_table(state.get("evidence_table", [])),
-    }
+        "low_relevance_citations": nli_feedback or "None detected.",
+    })
+    messages = build_messages(_CFG["system"], prompt)
 
+    provider = registry.get_stage_provider_name("self_refine")
 
-self_refine_node = make_simple_node(
-    role="self_refiner",
-    prompt_name="self_refine",
-    state_mapper=_state_mapper,
-    output_key="draft",
-    extract_text=False,  # raw content, same as original
-)
+    def _is_connection_error(e: Exception) -> bool:
+        return "Connection error" in str(e) or "APIConnectionError" in type(e).__name__
+
+    async def _invoke_with_retry():
+        last_err = None
+        for attempt in range(3):
+            try:
+                return await llm.ainvoke(messages)
+            except Exception as e:
+                if not _is_connection_error(e):
+                    raise
+                last_err = e
+                if attempt < 2:
+                    wait = 4 * (2 ** attempt)
+                    await asyncio.sleep(wait)
+
+        for fb_name, fb_llm in registry.get_fallback_chain("self_refine", exclude=provider):
+            try:
+                return await fb_llm.ainvoke(messages)
+            except Exception:
+                continue
+        raise last_err
+
+    resp = await _invoke_with_retry()
+    return {"draft": resp.content}

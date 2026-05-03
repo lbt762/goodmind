@@ -6,21 +6,20 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
 if TYPE_CHECKING:
     from src.graph import PipelineState
 
-from src.agents.providers import Providers
+from src.agents.providers import get_registry
 from src.project import get_prompt, get_role_config
-from src.roles import get_llm
-from src.utils import clean_text
+from langchain_core.runnables import RunnableConfig
+from src.utils import build_messages, clean_text
 
 _MW = get_role_config("markdown_writer")
 
 _EID_RE = re.compile(r"\[E(\d{3})\]")
 
-# Internal pipeline markers that should never appear in final output
+# Internal pipeline markers injected by url_verify / evidence formatting.
+# These are useful for debugging but must be stripped from user-facing output.
 _ARTIFACT_TAGS = [
     "[UNVERIFIED]", "[NEEDS VALIDATION]", "[NEEDS DATA]",
     "[REACHABLE]", "[UNREACHABLE]", "[TITLE_MATCH]",
@@ -52,21 +51,17 @@ def _postprocess_markdown(md: str) -> str:
     sources_match = _SOURCES_HEADER_RE.search(md)
 
     if sources_match:
+        # Split at sources section boundary: linkify [E###] in body as
+        # clickable refs, and add <a id="ref-eNNN"> anchors in sources.
         body = md[:sources_match.start()]
         sources_section = md[sources_match.start():]
 
-        # Add anchors to source lines containing [E###]
-        def _add_source_anchor(line_match: re.Match) -> str:
-            line = line_match.group(0)
-            eid_match = _EID_RE.search(line)
-            if eid_match:
-                eid_num = eid_match.group(1)
-                return f'<a id="ref-e{eid_num}"></a>{line}'
-            return line
+        # Add anchors: find all [E###] in sources section and add anchor before them
+        def _add_anchor(m: re.Match) -> str:
+            eid_num = m.group(1)
+            return f'<a id="ref-e{eid_num}"></a>{m.group(0)}'
 
-        sources_section = re.sub(
-            r"^[-*]\s+.+$", _add_source_anchor, sources_section, flags=re.MULTILINE,
-        )
+        sources_section = _EID_RE.sub(_add_anchor, sources_section)
 
         # In body only: [E001] → <a href="#ref-e001">[E001]</a>
         body = _EID_RE.sub(
@@ -87,22 +82,26 @@ def _postprocess_markdown(md: str) -> str:
 
 
 async def markdown_node(
-    state: PipelineState, providers: Providers,
+    state: PipelineState, config: RunnableConfig,
 ) -> dict[str, Any]:
     plan = state.get("final_plan")
     if not plan:
         return {"final_markdown": ""}
 
-    prompt = get_prompt("markdown").format_map({
-        "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
-    })
-    resp = await get_llm(providers, "markdown_writer").ainvoke([
-        SystemMessage(content=_MW["system"]),
-        HumanMessage(content=prompt),
-    ])
-    md = resp.content
-    md = _postprocess_markdown(md)
-    return {"final_markdown": md}
+    try:
+        llm = get_registry().get_for_stage("markdown")
+        prompt = get_prompt("markdown").format_map({
+            "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
+        })
+        resp = await llm.ainvoke(
+            build_messages(_MW["system"], prompt),
+        )
+        md = resp.content
+        md = _postprocess_markdown(md)
+        return {"final_markdown": md}
+    except Exception:
+        md = plan_to_markdown_fallback(plan)
+        return {"final_markdown": md}
 
 
 def plan_to_markdown_fallback(plan: dict[str, Any]) -> str:
@@ -169,7 +168,7 @@ def plan_to_markdown_fallback(plan: dict[str, Any]) -> str:
             else:
                 lines.append(f"- {anchor}[{title}]({url})")
     else:
-        lines.append("- (no sources)")
+        lines.append("(No sources available)")
     lines.append("")
 
     md = "\n".join(lines)

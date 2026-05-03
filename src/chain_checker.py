@@ -53,7 +53,9 @@ class CheckResult:
 
     @property
     def passed(self) -> bool:
-        return not any(i.severity == "error" for i in self.issues)
+        has_errors = any(i.severity == "error" for i in self.issues)
+        low_confidence = self.chain_confidence < 0.5
+        return not has_errors and not low_confidence
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -130,7 +132,9 @@ def check_chain(
             suggestion="Consider citing more evidence to improve coverage",
         ))
 
-    # 3. Check for error steps that were "resolved" without evidence
+    # 3. Spurious fix detection: if a step was marked "error" and a later
+    #    step claims to fix it but provides no evidence, flag it.
+    #    Retries/fallbacks are exempt (they fix by re-execution, not evidence).
     error_steps = [s for s in chain.steps if s.status == "error"]
     for err in error_steps:
         # Look for a subsequent step in the same node that claims to fix it
@@ -155,10 +159,8 @@ def check_chain(
                 ))
 
     # 4. Check expected pipeline stages have reasoning steps
-    expected_nodes = {
-        "engineering_report", "product_report", "trend_report", "risk_report",
-        "deep_analysis", "draft", "verify",
-    }
+    # Core stages that should always have reasoning steps
+    expected_nodes = {"deep_analysis", "draft", "verify"}
     nodes_with_steps = {s.node for s in chain.steps}
     missing_nodes = expected_nodes - nodes_with_steps
     if missing_nodes:

@@ -1,0 +1,88 @@
+"""AppContainer — dependency injection factory.
+
+Reads STORAGE_BACKEND env var to select the adapter set:
+  file (default) → ChromaDB + JSON files, single/multi-user via subdirs
+  pg             → PostgreSQL + pgvector, full multi-user with row isolation
+
+Usage:
+    container = build("user-uuid-or-default")
+    config = {
+        "configurable": {
+            "providers": providers,
+            "logger": logger,
+            "memory": container.memory,
+            "experience": container.experience,
+        }
+    }
+
+The container is cheap to construct per-request; adapters may cache
+internal connections (pool, ChromaDB client) at the module level.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.ports.experience import ExperiencePort
+    from src.ports.memory import MemoryPort
+    from src.ports.run_store import RunStorePort
+
+
+@dataclass
+class AppContainer:
+    memory: "MemoryPort"           # injected into nodes via config["configurable"]
+    experience: "ExperiencePort"   # injected into nodes via config["configurable"]
+    run_store: "RunStorePort"      # used by server.py for task persistence
+    user_id: str
+    run_base_dir: Path             # base dir for RunLogger (user-scoped)
+
+
+def build(user_id: str) -> AppContainer:
+    """Build a container for the given user using the configured backend."""
+    backend = os.getenv("STORAGE_BACKEND", "file").lower()
+
+    if backend == "pg":
+        return _build_pg(user_id)
+    return _build_file(user_id)
+
+
+def _build_file(user_id: str) -> AppContainer:
+    from src.adapters.file.experience import FileExperience
+    from src.adapters.file.memory import DualFileMemory
+    from src.adapters.file.run_store import FileRunStore
+
+    run_store = FileRunStore(user_id=user_id)
+    return AppContainer(
+        memory=DualFileMemory(user_id=user_id),
+        experience=FileExperience(user_id=user_id),
+        run_store=run_store,
+        user_id=user_id,
+        run_base_dir=run_store.base_dir,
+    )
+
+
+def _build_pg(user_id: str) -> AppContainer:
+    import asyncio
+    from src.adapters.pg.db import get_pool
+    from src.adapters.pg.experience import PgExperience
+    from src.adapters.pg.memory import DualPgMemory
+    from src.adapters.pg.run_store import PgRunStore
+
+    # get_pool() is async; call synchronously here via the running loop.
+    # In server context this is called inside an async route, so the loop exists.
+    pool = asyncio.get_event_loop().run_until_complete(get_pool())
+
+    project_root = Path(__file__).resolve().parent.parent
+    run_base = project_root / "runs" / user_id
+
+    return AppContainer(
+        memory=DualPgMemory(pool=pool, user_id=user_id),
+        experience=PgExperience(pool=pool, user_id=user_id),
+        run_store=PgRunStore(pool=pool, user_id=user_id),
+        user_id=user_id,
+        run_base_dir=run_base,
+    )

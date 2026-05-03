@@ -5,6 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import re
+import unicodedata
+
+from langchain_core.runnables import RunnableConfig
+
 import httpx
 
 from src.logger import RunLogger
@@ -19,6 +24,37 @@ from src.search.rerank import (
 _SEARCH_ADAPTERS: list[SearchAdapter] | None = None
 
 
+def _normalize_title(title: str) -> str:
+    """Normalize a title for fuzzy comparison."""
+    t = unicodedata.normalize("NFKC", title).lower()
+    t = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", t)
+    return t
+
+
+def _dedup_by_title(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Remove sources whose titles are near-identical, keeping the first seen."""
+    seen_titles: dict[str, int] = {}
+    result: list[dict[str, Any]] = []
+    for s in sources:
+        norm = _normalize_title(s.get("title", ""))
+        if not norm or len(norm) < 8:
+            result.append(s)
+            continue
+        # Use first 60 chars as key to catch partial title matches
+        key = norm[:60]
+        if key not in seen_titles:
+            seen_titles[key] = len(result)
+            result.append(s)
+        else:
+            # Keep the one with longer snippet
+            idx = seen_titles[key]
+            old_snippet = result[idx].get("snippet", "")
+            new_snippet = s.get("snippet", "")
+            if len(new_snippet) > len(old_snippet):
+                result[idx] = s
+    return result
+
+
 def _get_adapters() -> list[SearchAdapter]:
     global _SEARCH_ADAPTERS
     if _SEARCH_ADAPTERS is None:
@@ -27,17 +63,19 @@ def _get_adapters() -> list[SearchAdapter]:
 
 
 async def search_node(
-    state: dict[str, Any], logger: RunLogger,
+    state: dict[str, Any], config: RunnableConfig,
 ) -> dict[str, Any]:
+    logger: RunLogger = config["configurable"]["logger"]
     topic = state["topic"]
     cfg = load_project_config()
-    templates = cfg.get("search", {}).get("enrichment_queries", [])
+    search_cfg = cfg.get("search", {})
+    templates = search_cfg.get("enrichment_queries", [])
     base_queries = [topic]
     for tmpl in templates:
         base_queries.append(tmpl.replace("{topic}", topic))
-    # Each query node may return multiple lines (up to 3 sub-queries)
-    for key in ("engineering_query", "product_query", "trend_query", "risk_query"):
-        raw = state.get(key) or ""
+    # v2: read from queries list (each entry has "text" with up to 3 sub-queries)
+    for q in state.get("queries", []):
+        raw = q.get("text", "") if isinstance(q, dict) else str(q)
         for line in raw.splitlines():
             if line.strip():
                 base_queries.append(line.strip())
@@ -49,7 +87,8 @@ async def search_node(
 
     adapters = _get_adapters()
 
-    # Phase 1: Fire ALL (query × adapter) combinations in parallel
+    # Phase 1: Cartesian product of (queries × adapters), all fired concurrently.
+    # Each adapter returns top-8 results per query.
     async with httpx.AsyncClient(
         timeout=30,
         headers={"User-Agent": "ResearchPlanner/2.0 (+langgraph)"},
@@ -68,7 +107,8 @@ async def search_node(
 
         raw_outputs = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Phase 2: Group results by query, merge with RRF, then global dedup
+    # Phase 2: Per-query RRF fusion across adapters, then take top 8 per query.
+    # RRF (Reciprocal Rank Fusion) merges ranked lists from different engines.
     query_runs: dict[str, list[dict[str, Any]]] = {}
     diagnostics: list[dict[str, Any]] = []
     for i, output in enumerate(raw_outputs):
@@ -107,7 +147,11 @@ async def search_node(
             seen[url] = s
     sources = list(seen.values())
 
-    # Build evidence table with stable IDs
+    # Phase 3b: Title-based dedup — same paper from different mirrors
+    sources = _dedup_by_title(sources)
+
+    # Build evidence table with sequential IDs (E001, E002, ...).
+    # These EIDs are the canonical citation keys used throughout the pipeline.
     evidence_table: list[dict[str, Any]] = []
     for idx, s in enumerate(sources):
         evidence_table.append({
@@ -125,12 +169,26 @@ async def search_node(
         evidence_count=len(evidence_table),
     )
     if len(sources) < 3:
-        msg = (
-            "Search returned fewer than 3 unique sources. "
-            "Check adapter keys in .env and fallback_sources in project.yaml."
-        )
-        logger.log_event("search_aggregate", "error", error=msg)
-        raise RuntimeError(msg)
+        fallback = search_cfg.get("fallback_sources", [])
+        if fallback:
+            logger.log_event("search_fallback", "warning",
+                           message=f"Using {len(fallback)} fallback sources")
+            for idx, fb in enumerate(fallback[:10]):
+                evidence_table.append({
+                    "eid": f"E{idx + 1:03d}",
+                    "title": fb.get("title", ""),
+                    "url": fb.get("url", ""),
+                    "snippet": fb.get("snippet", ""),
+                    "query_origin": "fallback",
+                })
+            sources = fallback[:10]
+        else:
+            msg = (
+                "Search returned fewer than 3 unique sources. "
+                "Check adapter keys in .env and fallback_sources in project.yaml."
+            )
+            logger.log_event("search_aggregate", "error", error=msg)
+            raise RuntimeError(msg)
 
     return {
         "sources": sources,

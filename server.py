@@ -18,6 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# Route all HuggingFace traffic to the Chinese mirror.
+# Must be set before any huggingface_hub / sentence_transformers import.
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+
+import re
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,9 +40,9 @@ from src.reasoning_chain import ReasoningChain
 # App setup
 # ---------------------------------------------------------------------------
 app = FastAPI(
-    title="Multi-Agent Research Pipeline",
-    description="Orchestrates GPT, Gemini, Claude, and Grok to produce structured research plans.",
-    version="1.0.0",
+    title="GoodMind Research Pipeline",
+    description="Multi-model research pipeline with dynamic perspectives and tag-based model routing.",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -47,40 +54,31 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Node labels
+# Node labels (v2 — matches graph.py node names)
 # ---------------------------------------------------------------------------
 _NODE_LABELS = {
-    "engineering_query": "Engineering Query",
-    "product_query": "Product Query",
-    "trend_query": "Trend Query",
-    "risk_query": "Risk Query",
+    "meta_planner": "Meta-Planner",
+    "generate_query": "Query Generation",
     "search": "Search",
     "url_verify": "URL Verify",
-    "engineering_report": "Engineering Report",
-    "product_report": "Product Report",
-    "trend_report": "Trend Report",
-    "risk_report": "Risk Report",
+    "write_report": "Report Writing",
     "report_depth_gate": "Report Depth Gate",
+    "report_augment": "Report Augment",
     "memory": "Memory",
     "deep_analysis": "Deep Analysis",
     "draft": "Draft Plan",
+    "draft_gate": "Draft Gate",
     "self_refine": "Self-Refine",
     "verify": "Verification",
     "chain_check": "Chain Check",
-    "coverage_audit": "Coverage Audit",
-    "review_technical": "Technical Review",
-    "review_product": "Product Review",
+    "run_review": "Review",
+    "review_sync": "Review Sync",
     "finalize": "Finalize",
+    "coverage_audit": "Coverage Audit",
     "markdown": "Markdown",
 }
 
-_RERUNNABLE_NODES = {
-    "engineering_report", "product_report", "trend_report", "risk_report",
-}
-
 _TEXT_KEYS = {
-    "engineering_query", "product_query", "trend_query", "risk_query",
-    "engineering_report", "product_report", "trend_report", "risk_report",
     "deep_analysis", "draft", "verification_report",
     "critique_technical", "critique_product", "final_markdown",
 }
@@ -115,11 +113,6 @@ class ResearchRequest(BaseModel):
     direction: str | None = None
 
 
-class RerunRequest(BaseModel):
-    from_run: str
-    reports: list[str] = Field(min_length=1)
-
-
 class IngestTextRequest(BaseModel):
     text: str = Field(min_length=1)
     collection: str = "user"
@@ -149,6 +142,8 @@ class MemoryQueryRequest(BaseModel):
 async def _run_pipeline(run_id: str, topic: str, constraints: str, direction: str | None) -> None:
     """Execute the full pipeline as a background task."""
     from src.config import build_direction_context, get_research_direction_config
+    from src.agents.providers import build_providers
+    from src.container import build as build_container
     from src.graph import build_graph
     from src.output import plan_to_markdown_fallback
 
@@ -163,23 +158,32 @@ async def _run_pipeline(run_id: str, topic: str, constraints: str, direction: st
     direction_context = build_direction_context(direction_cfg)
 
     try:
-        graph = build_graph(logger)
-        config = {"configurable": {"thread_id": run_id}}
+        providers = build_providers()
+        container = build_container("default")
+        graph = build_graph()
+        config = {
+            "configurable": {
+                "thread_id": run_id,
+                "providers": providers,
+                "logger": logger,
+                "memory": container.memory,
+                "experience": container.experience,
+            },
+        }
 
         initial_state = {
             "topic": topic,
             "constraints": constraints,
             "direction_context": direction_context,
-            "engineering_query": "",
-            "product_query": "",
-            "trend_query": "",
-            "risk_query": "",
+            "perspectives": [],
+            "review_angles": [],
+            "queries": [],
+            "reports": [],
+            "reviews": [],
             "sources": [],
             "search_diagnostics": [],
-            "engineering_report": "",
-            "product_report": "",
-            "trend_report": "",
-            "risk_report": "",
+            "augmented_reports": [],
+            "routing_signals": {},
             "memory_hits": [],
             "evidence_table": [],
             "deep_analysis": "",
@@ -189,6 +193,8 @@ async def _run_pipeline(run_id: str, topic: str, constraints: str, direction: st
             "critique_product": "",
             "reasoning_chain": ReasoningChain(),
             "chain_check_result": {},
+            "_draft_retries": 0,
+            "_draft_feedback": "",
             "final_plan": None,
             "final_markdown": "",
         }
@@ -308,11 +314,19 @@ async def get_research(run_id: str):
     return result
 
 
+_RUN_ID_PATTERN = re.compile(r"^run-[\w\-]+$")
+
+
 @app.delete("/api/research/{run_id}")
 async def delete_research(run_id: str):
     """Delete a run's data."""
+    if not _RUN_ID_PATTERN.match(run_id):
+        raise HTTPException(status_code=400, detail="Invalid run_id format")
     _tasks.pop(run_id, None)
-    run_dir = _get_run_log_dir() / run_id
+    run_dir = (_get_run_log_dir() / run_id).resolve()
+    base_dir = _get_run_log_dir().resolve()
+    if not str(run_dir).startswith(str(base_dir)):
+        raise HTTPException(status_code=400, detail="Invalid run_id")
     if run_dir.exists():
         import shutil
         shutil.rmtree(run_dir)
@@ -352,116 +366,6 @@ async def list_history(limit: int = 20):
     return {"runs": runs}
 
 
-@app.post("/api/rerun")
-async def rerun(req: RerunRequest):
-    """Selectively rerun specific report nodes from a previous run."""
-    invalid = [r for r in req.reports if r not in _RERUNNABLE_NODES]
-    if invalid:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid report names: {invalid}. Valid: {sorted(_RERUNNABLE_NODES)}",
-        )
-
-    run_log_dir = _get_run_log_dir()
-    source_dir = run_log_dir / req.from_run
-    if not source_dir.exists():
-        raise HTTPException(status_code=404, detail=f"Source run '{req.from_run}' not found")
-
-    logger = RunLogger()
-    run_id = logger.run_id
-
-    _tasks[run_id] = {
-        "run_id": run_id,
-        "status": "running",
-        "topic": "rerun",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "result": None,
-        "error": None,
-    }
-
-    asyncio.create_task(_run_rerun(run_id, req.from_run, req.reports, logger))
-    return {"run_id": run_id, "status": "running", "source_run": req.from_run}
-
-
-async def _run_rerun(run_id: str, from_run: str, reports: list[str], logger: RunLogger) -> None:
-    from src.agents.providers import build_providers
-    from src.agents.researcher import (
-        engineering_report_node,
-        product_report_node,
-        risk_report_node,
-        trend_report_node,
-    )
-    from src.config import (
-        DEFAULT_RESEARCH_CONSTRAINTS,
-        DEFAULT_RESEARCH_TOPIC,
-        build_direction_context,
-        get_research_direction_config,
-    )
-
-    report_fns = {
-        "engineering_report": engineering_report_node,
-        "product_report": product_report_node,
-        "trend_report": trend_report_node,
-        "risk_report": risk_report_node,
-    }
-
-    task = _tasks[run_id]
-
-    try:
-        logger.log_event("rerun", "start", source_run=from_run, reports=reports)
-
-        run_log_dir = _get_run_log_dir()
-        source_dir = run_log_dir / from_run
-        prev_state: dict[str, Any] = {}
-        for txt_file in source_dir.glob("*.txt"):
-            prev_state[txt_file.stem] = txt_file.read_text(encoding="utf-8")
-        for name, key in [("evidence_table.json", "evidence_table"), ("memory_hits.json", "memory_hits")]:
-            json_path = source_dir / name
-            if json_path.exists():
-                prev_state[key] = json.loads(json_path.read_text(encoding="utf-8"))
-
-        providers = build_providers()
-        direction_cfg = get_research_direction_config(os.getenv("RESEARCH_DIRECTION"))
-        direction_context = build_direction_context(direction_cfg)
-
-        state = {
-            "topic": DEFAULT_RESEARCH_TOPIC,
-            "constraints": DEFAULT_RESEARCH_CONSTRAINTS,
-            "direction_context": direction_context,
-            "sources": prev_state.get("sources", []),
-            "evidence_table": prev_state.get("evidence_table", []),
-            "reasoning_chain": ReasoningChain(),
-            "engineering_report": prev_state.get("engineering_report", ""),
-            "product_report": prev_state.get("product_report", ""),
-            "trend_report": prev_state.get("trend_report", ""),
-            "risk_report": prev_state.get("risk_report", ""),
-        }
-
-        results: dict[str, int] = {}
-        for report_key in reports:
-            fn = report_fns[report_key]
-            _broadcast(run_id, {"type": "node_start", "node": report_key})
-            result = await fn(state, providers)
-            state.update(result)
-            text = result.get(report_key, "")
-            logger.save_text(f"{report_key}.txt", text)
-            word_count = len(text.split())
-            results[report_key] = word_count
-            logger.log_event("rerun_node", "ok", node=report_key, words=word_count)
-            _broadcast(run_id, {"type": "node_complete", "node": report_key, "words": word_count})
-
-        task["status"] = "completed"
-        task["result"] = {"rerun_results": results}
-        _broadcast(run_id, {"type": "status", "status": "completed"})
-
-    except Exception as ex:
-        error_msg = f"{type(ex).__name__}: {ex}"
-        logger.log_event("rerun", "error", error=error_msg)
-        task["status"] = "failed"
-        task["error"] = error_msg
-        _broadcast(run_id, {"type": "status", "status": "failed", "error": error_msg})
-
-
 # --- Knowledge Base (RAG) ---
 
 @app.post("/api/ingest/text")
@@ -474,12 +378,19 @@ async def ingest_text_endpoint(req: IngestTextRequest):
     return {"chunks": count, "collection": req.collection}
 
 
+_INGEST_ALLOWED_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".pdf"}
+
+
 @app.post("/api/ingest/file")
 async def ingest_file_endpoint(req: IngestFileRequest):
     from ingest import ingest_file
     from src.memory import get_memory
 
-    path = Path(req.path)
+    path = Path(req.path).resolve()
+    if path.suffix.lower() not in _INGEST_ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type: {path.suffix}")
+    if ".." in Path(req.path).parts:
+        raise HTTPException(status_code=400, detail="Path traversal not allowed")
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"File not found: {path}")
 

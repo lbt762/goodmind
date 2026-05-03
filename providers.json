@@ -1,0 +1,215 @@
+{
+  "models": {
+    "gpt": {
+      "backend": "openai",
+      "api_key_env": "OPENAI_API_KEY",
+      "base_url_env": "OPENAI_BASE_URL",
+      "model_env": "OPENAI_CHAT_MODEL_ID",
+      "context_window": 128000
+    },
+    "gpt_hk": {
+      "extends": "gpt",
+      "api_key_env": "OPENAI_HK_API_KEY",
+      "base_url_env": "OPENAI_HK_BASE_URL"
+    },
+    "gpt_cc": {
+      "extends": "gpt",
+      "api_key_env": "OPENAI_CC_API_KEY",
+      "base_url_env": "OPENAI_CC_BASE_URL"
+    },
+    "gpt_fast": {
+      "extends": "gpt",
+      "default_model": "gpt-5.4-mini",
+      "context_window": 128000
+    },
+    "gpt_nano": {
+      "extends": "gpt",
+      "default_model": "gpt-5.4-nano",
+      "context_window": 128000
+    },
+    "claude": {
+      "backend": "anthropic",
+      "api_key_env": "CLAUDE_API_KEY",
+      "base_url_env": "CLAUDE_BASE_URL",
+      "model_env": "CLAUDE_MODEL",
+      "context_window": 200000
+    },
+    "claude_hk": {
+      "extends": "claude",
+      "api_key_env": "CLAUDE_HK_API_KEY",
+      "base_url_env": "CLAUDE_HK_BASE_URL"
+    },
+    "claude_cc": {
+      "extends": "claude",
+      "api_key_env": "CLAUDE_CC_API_KEY",
+      "base_url_env": "CLAUDE_CC_BASE_URL"
+    },
+    "claude_thinking": {
+      "backend": "anthropic_thinking",
+      "api_key_env": "CLAUDE_API_KEY",
+      "base_url_env": "CLAUDE_BASE_URL",
+      "model_env": "CLAUDE_MODEL",
+      "context_window": 200000
+    },
+    "grok": {
+      "backend": "openai",
+      "api_key_env": "GROK_API_KEY",
+      "base_url_env": "GROK_BASE_URL",
+      "model_env": "GROK_MODEL_ID",
+      "context_window": 128000
+    },
+    "gemini": {
+      "backend": "openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "base_url_env": "GEMINI_BASE_URL",
+      "model_env": "GEMINI_MODEL_ID",
+      "context_window": 1000000
+    },
+    "gemini_hk": {
+      "extends": "gemini",
+      "api_key_env": "GEMINI_HK_API_KEY",
+      "base_url_env": "GEMINI_HK_BASE_URL",
+      "default_model": "gemini-3.1-pro-preview"
+    },
+    "gemini_cc": {
+      "extends": "gemini",
+      "api_key_env": "GEMINI_CC_API_KEY",
+      "base_url_env": "GEMINI_CC_BASE_URL",
+      "default_model": "gemini-3.1-pro-preview"
+    },
+    "gemini_fast": {
+      "extends": "gemini",
+      "default_model": "gemini-2.5-flash",
+      "context_window": 1000000
+    },
+    "gemini_search": {
+      "backend": "gemini_search",
+      "api_key_env": "GEMINI_API_KEY",
+      "base_url_env": "GEMINI_BASE_URL",
+      "model_env": "GEMINI_MODEL_ID",
+      "context_window": 1000000
+    }
+  },
+  
+  "capability_rankings": {
+    "reasoning": [
+      {"model": "claude_thinking", "score": 0},
+      {"model": "claude", "score": 95},
+      {"model": "claude_hk", "score": 95},
+      {"model": "claude_cc", "score": 95},
+      {"model": "gpt", "score": 90},
+      {"model": "gpt_hk", "score": 90},
+      {"model": "gpt_cc", "score": 90},
+      {"model": "gemini", "score": 88},
+      {"model": "grok", "score": 85}
+    ],
+    "structured_output": [
+      {"model": "claude", "score": 98},
+      {"model": "claude_hk", "score": 98},
+      {"model": "claude_cc", "score": 98},
+      {"model": "gpt", "score": 95},
+      {"model": "gpt_hk", "score": 95},
+      {"model": "gpt_cc", "score": 95},
+      {"model": "gemini", "score": 92},
+      {"model": "gpt_fast", "score": 90},
+      {"model": "gemini_fast", "score": 85}
+    ],
+    "speed": [
+      {"model": "gpt_nano", "score": 100},
+      {"model": "gpt_fast", "score": 95},
+      {"model": "gemini_fast", "score": 92},
+      {"model": "gpt", "score": 70},
+      {"model": "gpt_hk", "score": 70},
+      {"model": "gpt_cc", "score": 70},
+      {"model": "gemini", "score": 68}
+    ],
+    "long_context": [
+      {"model": "gemini", "score": 100},
+      {"model": "gemini_hk", "score": 100},
+      {"model": "gemini_cc", "score": 100},
+      {"model": "gemini_fast", "score": 100},
+      {"model": "claude", "score": 95},
+      {"model": "claude_hk", "score": 95},
+      {"model": "claude_cc", "score": 95},
+      {"model": "claude_thinking", "score": 0},
+      {"model": "gpt", "score": 80},
+      {"model": "gpt_hk", "score": 80},
+      {"model": "gpt_cc", "score": 80}
+    ],
+    "creativity": [
+      {"model": "claude", "score": 95},
+      {"model": "claude_hk", "score": 95},
+      {"model": "claude_cc", "score": 95},
+      {"model": "claude_thinking", "score": 0},
+      {"model": "gpt", "score": 88},
+      {"model": "gpt_hk", "score": 88},
+      {"model": "gpt_cc", "score": 88},
+      {"model": "grok", "score": 85},
+      {"model": "gemini", "score": 82}
+    ],
+    "cost_efficiency": [
+      {"model": "gpt_nano", "score": 100},
+      {"model": "gpt_fast", "score": 90},
+      {"model": "gemini_fast", "score": 88},
+      {"model": "gpt", "score": 60},
+      {"model": "gemini", "score": 55}
+    ],
+    "realtime": [
+      {"model": "grok", "score": 100},
+      {"model": "gemini_search", "score": 95},
+      {"model": "gemini", "score": 70},
+      {"model": "gpt", "score": 60}
+    ],
+    "grounding": [
+      {"model": "gemini_search", "score": 100},
+      {"model": "grok", "score": 85},
+      {"model": "gemini", "score": 75},
+      {"model": "gemini_hk", "score": 75},
+      {"model": "gemini_cc", "score": 75}
+    ]
+  },
+  
+  "stage_requirements": {
+    "meta_planner": {
+      "reasoning": 0.7,
+      "structured_output": 0.2,
+      "creativity": 0.1
+    },
+    "deep_analysis": {
+      "reasoning": 0.6,
+      "long_context": 0.3,
+      "creativity": 0.1
+    },
+    "draft": {
+      "reasoning": 0.4,
+      "structured_output": 0.4,
+      "speed": 0.2
+    },
+    "self_refine": {
+      "speed": 0.5,
+      "structured_output": 0.3,
+      "reasoning": 0.2
+    },
+    "verify": {
+      "reasoning": 0.5,
+      "structured_output": 0.4,
+      "speed": 0.1
+    },
+    "review": {
+      "reasoning": 0.6,
+      "structured_output": 0.2,
+      "creativity": 0.2
+    },
+    "finalize": {
+      "structured_output": 0.5,
+      "reasoning": 0.3,
+      "speed": 0.1,
+      "cost_efficiency": 0.1
+    },
+    "markdown": {
+      "speed": 0.6,
+      "structured_output": 0.3,
+      "cost_efficiency": 0.1
+    }
+  }
+}

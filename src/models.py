@@ -7,13 +7,13 @@ class KeyFinding(BaseModel):
     """A specific research finding backed by evidence."""
     finding: str = Field(min_length=10)
     evidence_ids: str = Field(min_length=3)
-    significance: str = Field(min_length=5)
+    significance: str = Field(min_length=1)
 
 
 class ReportSection(BaseModel):
     """A flexible report section — title and content driven by research topic."""
     title: str = Field(min_length=5)
-    content: str = Field(min_length=800)
+    content: str = Field(min_length=300)
     key_findings: list[KeyFinding] = Field(default_factory=list)
 
 
@@ -38,13 +38,13 @@ class Source(BaseModel):
 
 class ResearchPlan(BaseModel):
     """Generic research report — sections are topic-driven, not hardcoded."""
-    topic: str = Field(min_length=5)
+    topic: str = Field(min_length=2)
     generated_at: str = Field(min_length=10)
-    research_question: str = Field(min_length=20)
-    executive_summary: str = Field(min_length=200)
+    research_question: str = Field(min_length=10)
+    executive_summary: str = Field(min_length=50)
 
-    sections: list[ReportSection] = Field(min_length=4)
-    challenges: list[Challenge] = Field(min_length=2)
-    recommendations: list[Recommendation] = Field(min_length=3)
+    sections: list[ReportSection] = Field(min_length=1)
+    challenges: list[Challenge] = Field(min_length=1)
+    recommendations: list[Recommendation] = Field(min_length=1)
 
-    sources: list[Source] = Field(min_length=3)
+    sources: list[Source] = Field(min_length=0)

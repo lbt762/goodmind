@@ -23,6 +23,25 @@ from anthropic import Anthropic
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
+def read_user_input(prompt: str) -> str:
+    """读取用户输入，支持多行文本，单独一行输入 // 结束。"""
+    print(prompt)
+    print("(多行输入，单独一行输入 // 结束)")
+
+    lines = []
+    while True:
+        try:
+            line = input()
+        except (EOFError, KeyboardInterrupt):
+            raise
+
+        if line.strip() == "//":
+            break
+        lines.append(line)
+
+    return "\n".join(lines).strip()
+
+
 def _resolve_config_path() -> Path:
     """Resolve project.yaml: env override → active workspace → root fallback."""
     env = os.getenv("PROJECT_YAML")
@@ -42,7 +61,101 @@ def _resolve_config_path() -> Path:
 
 CONFIG_PATH = _resolve_config_path()
 
-# Sections the configurator may modify (domain-specific)
+
+def _resolve_run_log_dir() -> Path:
+    """Resolve runs directory: env override -> active workspace -> root fallback."""
+    env = os.getenv("RUN_LOG_DIR")
+    if env:
+        return Path(env)
+    state_file = PROJECT_ROOT / "workspace.json"
+    if state_file.exists():
+        import json
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            active = state.get("active")
+            if active:
+                return PROJECT_ROOT / "projects" / active / "runs"
+        except (ValueError, OSError):
+            pass
+    return PROJECT_ROOT / "runs"
+
+
+def _find_successful_runs(limit: int = 3) -> list[Path]:
+    """Find the most recent run directories that contain final_plan.md."""
+    runs_dir = _resolve_run_log_dir()
+    if not runs_dir.exists():
+        return []
+    results = []
+    for run_dir in sorted(runs_dir.glob("run-*"), reverse=True):
+        if (run_dir / "final_plan.md").exists():
+            results.append(run_dir)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def _summarize_research_history() -> str | None:
+    """Compress recent final_plan.md files into a comprehensive summary."""
+    run_dirs = _find_successful_runs(limit=3)
+    if not run_dirs:
+        return None
+
+    try:
+        from src.agents.providers import get_registry
+        llm = get_registry().get("gpt_fast")
+    except Exception:
+        return None
+
+    # Collect reports from recent runs (newest first)
+    reports: list[tuple[str, str]] = []
+    for run_dir in run_dirs:
+        report_path = run_dir / "final_plan.md"
+        report_text = report_path.read_text(encoding="utf-8")
+        run_id = run_dir.name  # e.g. run-20260402T065747Z-abf61d7f
+        reports.append((run_id, report_text))
+
+    if len(reports) == 1:
+        run_id, text = reports[0]
+        prompt = (
+            "请将以下研究报告压缩为完整的结构化摘要（4000字以内），要求：\n"
+            "1. 保留研究主题、核心问题和研究目标的完整描述\n"
+            "2. 保留每个章节/视角的标题和核心发现（每个视角2-3句话）\n"
+            "3. 保留所有具体的数据、指标、对比结论、技术选型建议\n"
+            "4. 保留关键建议、待解决问题、已知局限\n"
+            "5. 保留章节间的逻辑关系和交叉引用\n"
+            "去掉证据引用标记（[E001]等）和逐条论证过程，但保留结论。\n"
+            "去掉格式装饰（分隔线等），用紧凑的markdown输出。\n\n"
+            f"---\n\n{text}"
+        )
+    else:
+        # Multiple runs: summarize each, note evolution
+        parts = []
+        for i, (run_id, text) in enumerate(reports):
+            label = "最近一次" if i == 0 else f"第{len(reports) - i}次"
+            parts.append(f"### {label}研究 ({run_id})\n\n{text}")
+        combined = "\n\n---\n\n".join(parts)
+        prompt = (
+            f"以下是同一研究课题的{len(reports)}次研究报告（从最新到最旧）。\n"
+            "请压缩为一份完整的结构化摘要（5000字以内），要求：\n"
+            "1. 以最新一次的研究结果为主体\n"
+            "2. 保留每个章节/视角的标题和核心发现\n"
+            "3. 保留所有具体的数据、指标、对比结论、技术选型建议\n"
+            "4. 如果多次研究之间有变化或改进，标注出来\n"
+            "5. 保留关键建议、待解决问题、已知局限\n"
+            "去掉证据引用标记（[E001]等）和逐条论证过程，但保留结论。\n"
+            "去掉格式装饰（分隔线等），用紧凑的markdown输出。\n\n"
+            f"---\n\n{combined}"
+        )
+
+    try:
+        result = llm.invoke(prompt)
+        return result.content
+    except Exception:
+        return None
+
+# Sections the configurator may modify (domain-specific).
+# roles and specs are v1 legacy — meta-planner now handles perspective design
+# dynamically, so configure.py only needs to provide domain context.
 MUTABLE_SECTIONS = {
     "topic",
     "constraints",
@@ -50,7 +163,6 @@ MUTABLE_SECTIONS = {
     "default_direction",
     "directions",
     "roles",
-    "specs",
     "search",
 }
 
@@ -61,12 +173,31 @@ You are a research pipeline configurator. Your job is to help the user define
 a research direction, then produce the domain-specific YAML configuration for
 a multi-agent research pipeline.
 
+## How the pipeline works (you must understand this to generate good config)
+
+The pipeline uses a META-PLANNER that DYNAMICALLY decides research perspectives
+at runtime. You do NOT need to design fixed perspectives — the meta-planner
+will do that based on the topic and research direction.
+
+Pipeline flow:
+1. meta-planner reads topic + constraints + query_guidance + direction context
+   → decides N research perspectives (3-6) and M review angles. Each perspective
+   gets a model assigned by tag matching.
+2. For each perspective: generates queries → gathers information → writes a
+   research report with evidence citations.
+3. All reports are merged → deep cross-analysis → draft synthesis → self-refine
+   → claim verification → multi-angle review → final structured report.
+
+The pipeline's capabilities depend on the research direction configured by the
+user. Ask the user about their information sources and research methods to
+understand what the pipeline should do for their specific use case.
+
 ## Your workflow
 
 1. **Understand the user's research direction.**
    - Ask at least 2-3 clarifying questions before generating anything.
    - Ask about: research topic, specific problems to solve, expected output
-     format, constraints, what "success" looks like, key papers or benchmarks
+     format, constraints, what "success" looks like, key sources or benchmarks
      they already know about.
    - Summarize your understanding and ask the user to confirm before proceeding.
 
@@ -74,14 +205,25 @@ a multi-agent research pipeline.
    - Only after the user confirms your understanding, output the YAML block.
    - Wrap it in ```yaml ... ``` fences.
    - Include ALL of these top-level keys: topic, constraints, query_guidance,
-     default_direction, directions, roles, specs, search.
+     default_direction, directions, roles, search.
 
 ## Rules for YAML generation
 
 - `topic`: A concise (2-3 sentence) description of the research focus.
-- `constraints`: Ground rules — what must be true about the output. Include
-  pipeline stage names if the user mentions them.
-- `query_guidance`: Keywords and phrases for web search diversification.
+
+- `constraints`: Ground rules for the research output. Must be a >- string.
+  These are passed to the meta-planner and every downstream node, so write
+  constraints that guide WHAT to research, not HOW the pipeline works.
+
+- `query_guidance`: Domain-specific search keywords, source names, system names,
+  author names, benchmark names, technique acronyms. Must be a >- string.
+  The meta-planner reads this to write perspective-level search guidance.
+  Be SPECIFIC — the more concrete terms you provide, the better the search
+  queries will be.
+  BAD: "search for recent information"
+  GOOD: "[具体来源标题], [系统/工具名称], [作者姓名], [基准测试名],
+         [技术缩写], [出版物/期刊名], [关键算法名]"
+
 - `directions`: A DICT (not a list!) keyed by direction slug. All values
   must be strings (use >- for long text). Example:
   ```yaml
@@ -99,32 +241,30 @@ a multi-agent research pipeline.
   ```
   CRITICAL: `directions` must be a mapping (dict), NOT a YAML list (no leading `-`).
   CRITICAL: All values (factors, hypotheses, metrics) must be >- strings, NOT lists.
+
 - `default_direction`: Must match one of the keys in `directions`.
-- `constraints`: Must be a >- string, NOT a YAML list.
-- `query_guidance`: Must be a >- string, NOT a nested dict.
-- `roles`: Prompts for these roles: engineering_researcher,
-  product_researcher, trend_researcher, risk_researcher, deep_analyst,
-  planner, technical_reviewer, product_reviewer, verifier, finalizer,
-  markdown_writer.
-  The 4 researcher roles (engineering/product/trend/risk) MUST have ALL 3 fields:
-    - `system`: role-specific system prompt
-    - `query_perspective`: keywords for search query generation
-    - `brief_focus`: what the report should focus on
-  Other roles only need `system`.
-- `specs`: Templates for engineering, product, trend, risk — each with
-  role_intro, task, focus_areas (list), output_sections (list), safety_note.
-- `search`: enrichment_queries (list of 4) and fallback_sources (list of
-  at least 4, each with title, url, snippet).
+
+- `roles`: System prompts for pipeline stages that use LLM. Only include
+  roles that need domain-specific instructions. Each role only needs a
+  `system` field (a system prompt string).
+  Available roles: deep_analyst, planner, verifier, finalizer, markdown_writer.
+  NOTE: Do NOT generate researcher roles (engineering/product/trend/risk) or
+  reviewer roles — the meta-planner creates those dynamically at runtime.
+  Role system prompts should instruct agents to find EXTERNAL research,
+  not discuss pipeline internals.
+
+- `search`: enrichment_queries (list of 4-6 domain-specific search queries)
+  and fallback_sources (list of at least 4 real papers with real URLs).
+  Fallback sources must be REAL papers with REAL arxiv/ACL/etc URLs.
 
 ## Important
 
 - Use multi-line YAML scalars (>- or |) for long text.
-- All role system prompts must instruct agents to find EXTERNAL research,
-  not discuss pipeline internals or run history.
-- Focus areas and queries must be specific to the user's research direction.
-- Fallback sources must be REAL papers with REAL arxiv/ACL/etc URLs.
-- Do NOT include the `prompts` section — that is infrastructure and must
-  not be modified.
+- Do NOT include the `prompts` section — that is infrastructure.
+- Do NOT include `specs` — that is v1 legacy, no longer used.
+- Focus on providing rich domain context (query_guidance, directions,
+  enrichment_queries) rather than detailed role prompts. The meta-planner
+  uses your domain context to make better perspective design decisions.
 
 ## Adjustment mode
 
@@ -143,7 +283,7 @@ def _build_client() -> Anthropic:
     if not api_key:
         print("Error: CLAUDE_API_KEY must be set in .env")
         sys.exit(1)
-    kwargs: dict[str, Any] = {"api_key": api_key}
+    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 120.0}
     if base_url:
         kwargs["base_url"] = base_url.rstrip("/")
     # Proxy requires anthropic-beta header (NPE if missing)
@@ -180,13 +320,13 @@ def _validate_config(cfg: dict[str, Any]) -> list[str]:
     for key, expected in [
         ("topic", str), ("constraints", str), ("query_guidance", str),
         ("default_direction", str), ("directions", dict),
-        ("roles", dict), ("specs", dict), ("search", dict),
+        ("roles", dict), ("search", dict),
     ]:
         val = cfg.get(key)
         if val is not None and not isinstance(val, expected):
             errors.append(f"{key}: expected {expected.__name__}, got {type(val).__name__}")
 
-    # directions values must be str
+    # directions values must be dicts with string fields
     directions = cfg.get("directions")
     if isinstance(directions, dict):
         dd = cfg.get("default_direction", "")
@@ -199,13 +339,11 @@ def _validate_config(cfg: dict[str, Any]) -> list[str]:
                 if f in dv and not isinstance(dv[f], str):
                     errors.append(f"directions.{dk}.{f}: expected str, got {type(dv[f]).__name__}")
 
-    # researcher roles need 3 fields
+    # roles only need `system` field
     roles = cfg.get("roles", {})
-    for r in ("engineering_researcher", "product_researcher", "trend_researcher", "risk_researcher"):
-        if r in roles:
-            for f in ("system", "query_perspective", "brief_focus"):
-                if f not in roles[r]:
-                    errors.append(f"roles.{r}: missing '{f}'")
+    for role_name, role_cfg in roles.items():
+        if isinstance(role_cfg, dict) and "system" not in role_cfg:
+            errors.append(f"roles.{role_name}: missing 'system' field")
 
     return errors
 
@@ -304,7 +442,7 @@ def _offer_seed() -> None:
     print("\nRun `python main.py` to execute the pipeline.\n")
 
 
-def run_conversation(reset: bool = False) -> None:
+def run_conversation(reset: bool = False, no_history: bool = False) -> None:
     """Main conversation loop."""
     _load_env()
     client = _build_client()
@@ -315,6 +453,30 @@ def run_conversation(reset: bool = False) -> None:
 
     # Anthropic uses system as a separate parameter, not in messages
     system_parts = [SYSTEM_PROMPT]
+
+    # Load research history summary from latest successful run
+    if not no_history:
+        print("Loading research history...")
+        history_summary = _summarize_research_history()
+        if history_summary:
+            system_parts.append(
+                "## Previous Research Results\n\n"
+                "The user has previously run the research pipeline. "
+                "Below is a detailed summary of the research findings:\n\n"
+                f"{history_summary}\n\n"
+                "Use this context to:\n"
+                "- Deeply understand what has already been researched, including specific findings and conclusions\n"
+                "- When the user asks to adjust configuration, precisely identify which aspects of the existing research "
+                "need different query_guidance, constraints, or direction focus\n"
+                "- If the user says results were poor in some area, cross-reference with the summary to understand "
+                "what was actually produced and suggest concrete improvements to the configuration\n"
+                "- Suggest more specific query_guidance terms based on what the previous research covered or missed\n"
+                "- Avoid regenerating configurations that would produce the same results"
+            )
+            print("[OK] Research history loaded and summarized.\n")
+        else:
+            print("No previous research history found.\n")
+
     if is_adjustment and current_config:
         mutable = _extract_mutable(current_config)
         context = yaml.dump(mutable, default_flow_style=False, allow_unicode=True, sort_keys=False)
@@ -338,7 +500,7 @@ def run_conversation(reset: bool = False) -> None:
 
     while True:
         try:
-            user_input = input("You: ").strip()
+            user_input = read_user_input("You:")
         except (EOFError, KeyboardInterrupt):
             print("\nBye.")
             break
@@ -420,12 +582,7 @@ def run_conversation(reset: bool = False) -> None:
             # Confirm before saving
             print("[YAML configuration generated]")
             print(f"  Sections: {', '.join(new_yaml.keys())}")
-            try:
-                confirm = input("Save to project.yaml? (y/n): ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                print("\nCancelled.")
-                break
-
+            confirm = input("Save to project.yaml? (y/n): ").strip().lower()
             if confirm in ("y", "yes"):
                 # Filter: only keep mutable sections from LLM output
                 filtered = {k: v for k, v in new_yaml.items() if k in MUTABLE_SECTIONS}
@@ -450,8 +607,9 @@ def run_conversation(reset: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive research pipeline configurator")
     parser.add_argument("--reset", action="store_true", help="Start fresh, ignore existing config")
+    parser.add_argument("--no-history", action="store_true", help="Skip loading previous research results")
     args = parser.parse_args()
-    run_conversation(reset=args.reset)
+    run_conversation(reset=args.reset, no_history=args.no_history)
 
 
 if __name__ == "__main__":

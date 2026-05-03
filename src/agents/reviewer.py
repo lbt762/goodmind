@@ -1,53 +1,85 @@
-"""Reviewer nodes — technical critique + product critique in parallel.
+"""Reviewer node — Send-based single-angle review worker.
 
-Both reviewers follow the same pattern: format prompt with state, call LLM,
-return critique text. Generated via make_simple_node to avoid duplication.
+Each node handles ONE review angle (received via Send).
+LangGraph spawns M instances in parallel, each with independent checkpoint.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from src.graph import PipelineState
+from langchain_core.runnables import RunnableConfig
+from tenacity import retry, stop_after_attempt, wait_exponential
 
-from src.agents.base import make_simple_node
-from src.utils import format_evidence_table
-
-
-def _tech_mapper(state: "PipelineState") -> dict[str, str]:
-    return {
-        "topic": state["topic"],
-        "engineering_report": state["engineering_report"],
-        "deep_analysis": state["deep_analysis"],
-        "draft": state["draft"],
-        "verification_report": state.get("verification_report", ""),
-        "evidence_table": format_evidence_table(state.get("evidence_table", [])),
-    }
-
-
-def _prod_mapper(state: "PipelineState") -> dict[str, str]:
-    return {
-        "topic": state["topic"],
-        "product_report": state["product_report"],
-        "deep_analysis": state["deep_analysis"],
-        "draft": state["draft"],
-        "verification_report": state.get("verification_report", ""),
-        "evidence_table": format_evidence_table(state.get("evidence_table", [])),
-    }
-
-
-review_technical_node = make_simple_node(
-    role="technical_reviewer",
-    prompt_name="review_technical",
-    state_mapper=_tech_mapper,
-    output_key="critique_technical",
+from src.agents.providers import get_registry
+from src.project import get_prompt
+from src.utils import (
+    build_messages,
+    extract_evidence_ids,
+    extract_text_from_response,
+    format_evidence_split,
 )
 
-review_product_node = make_simple_node(
-    role="product_reviewer",
-    prompt_name="review_product",
-    state_mapper=_prod_mapper,
-    output_key="critique_product",
-    extract_text=False,  # original returned raw resp.content
-)
+
+async def run_review_node(
+    state: dict[str, Any], config: RunnableConfig,
+) -> dict[str, Any]:
+    """Run a single review from a given angle (Send worker).
+
+    Receives: {review_angle, topic, draft, deep_analysis, verification_report,
+               evidence_table, reports}
+    Returns: {"reviews": [one_review_dict]}
+    """
+    angle = state["review_angle"]
+    registry = get_registry()
+    provider_name = angle.get("provider", "gpt")
+    llm = registry.get(provider_name)
+
+    # Split evidence: full detail for cited items, compact for uncited
+    draft = state.get("draft", "")
+    cited_eids = set(extract_evidence_ids(draft))
+    evidence_text = format_evidence_split(
+        state.get("evidence_table", []), cited_eids,
+    )
+
+    prompt = get_prompt("review_v2").format_map({
+        "topic": state["topic"],
+        "review_name": angle["name"],
+        "review_focus": angle.get("focus", ""),
+        "draft": draft,
+        "verification_report": state.get("verification_report", ""),
+        "evidence_table": evidence_text,
+    })
+
+    system = (
+        f"You are a research reviewer with focus: {angle['name']}. "
+        f"Your job: {angle.get('focus', 'provide critical review')}. "
+        "Be thorough, adversarial, and evidence-based."
+    )
+    messages = build_messages(system, prompt)
+
+    @retry(
+        stop=stop_after_attempt(5),
+        wait=wait_exponential(multiplier=2, min=4, max=60),
+        reraise=True,
+    )
+    async def _invoke_with_retry():
+        try:
+            return await llm.ainvoke(messages)
+        except Exception as e:
+            if "Connection error" not in str(e) and "APIConnectionError" not in type(e).__name__:
+                raise
+            for fb_name, fb_llm in registry.get_fallback_chain("reviews", exclude=provider_name):
+                try:
+                    return await fb_llm.ainvoke(messages)
+                except Exception:
+                    continue
+            raise
+
+    resp = await _invoke_with_retry()
+    text = extract_text_from_response(resp.content)
+
+    # Return only the review via reducer. Legacy critique_technical/product
+    # fields are populated by _populate_legacy_critiques() in graph.py
+    # after all reviews complete, before finalize runs.
+    return {"reviews": [{"angle": angle["name"], "text": text}]}

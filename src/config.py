@@ -8,8 +8,8 @@ load_dotenv()
 # ---------------------------------------------------------------------------
 # LLM provider defaults
 # ---------------------------------------------------------------------------
-DEFAULT_OPENAI_API_KEY = "your-api-key-1"
-DEFAULT_OPENAI_BASE_URL = "http://127.0.0.1:8317/v1"
+DEFAULT_OPENAI_API_KEY = ""  # Must be set via environment variable
+DEFAULT_OPENAI_BASE_URL = ""  # Must be set via environment variable
 DEFAULT_OPENAI_MODEL = "gpt-5.3"
 
 DEFAULT_GEMINI_MODEL = "gemini-3-pro-preview"
@@ -46,10 +46,13 @@ def _resolve_run_log_dir() -> Path:
     import json
     state_file = Path("workspace.json")
     if state_file.exists():
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        active = state.get("active")
-        if active:
-            return Path("projects") / active / "runs"
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            active = state.get("active")
+            if active:
+                return Path("projects") / active / "runs"
+        except (json.JSONDecodeError, OSError):
+            pass
     return Path("runs")
 
 
