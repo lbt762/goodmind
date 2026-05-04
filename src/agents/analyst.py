@@ -25,6 +25,7 @@ from src.utils import (
     extract_evidence_ids,
     extract_text_from_response,
     format_evidence_table,
+    is_provider_fallback_error,
 )
 
 _ASPECTS = None
@@ -104,7 +105,7 @@ async def deep_analysis_node(
     chain.add_step("deep_analysis", "query", "reports + evidence", "Cross-referencing")
 
     def _is_connection_error(e: Exception) -> bool:
-        return "Connection error" in str(e) or "APIConnectionError" in type(e).__name__
+        return is_provider_fallback_error(e)
 
     async def _invoke_with_retry():
         # Phase 1: retry primary provider up to 3 times

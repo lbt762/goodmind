@@ -1,8 +1,8 @@
 """Interactive prompt configurator for project.yaml.
 
-Uses Claude to conduct a multi-turn dialogue, understand the user's research
-direction, ask clarifying questions, and then generate or modify the
-domain-specific sections of project.yaml.
+Uses the configured provider registry to conduct a multi-turn dialogue,
+understand the user's research direction, ask clarifying questions, and then
+generate or modify the domain-specific sections of project.yaml.
 
 Usage:
     python configure.py          # interactive mode
@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from anthropic import Anthropic
+
+from src.security import sanitize_error
+from src.utils import build_messages, extract_text_from_response
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -100,12 +102,6 @@ def _summarize_research_history() -> str | None:
     if not run_dirs:
         return None
 
-    try:
-        from src.agents.providers import get_registry
-        llm = get_registry().get("gpt_fast")
-    except Exception:
-        return None
-
     # Collect reports from recent runs (newest first)
     reports: list[tuple[str, str]] = []
     for run_dir in run_dirs:
@@ -148,8 +144,10 @@ def _summarize_research_history() -> str | None:
         )
 
     try:
-        result = llm.invoke(prompt)
-        return result.content
+        return _invoke_configurator_prompt(
+            "Compress previous research reports into concise, complete Markdown context.",
+            prompt,
+        )
     except Exception:
         return None
 
@@ -301,19 +299,105 @@ will provide the current YAML. In this case:
 """
 
 
-def _build_client() -> Anthropic:
-    """Build Anthropic client for Claude."""
-    api_key = os.getenv("CLAUDE_API_KEY", "")
-    base_url = os.getenv("CLAUDE_BASE_URL", "")
-    if not api_key:
-        print("Error: CLAUDE_API_KEY must be set in .env")
-        sys.exit(1)
-    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 120.0}
-    if base_url:
-        kwargs["base_url"] = base_url.rstrip("/")
-    # Proxy requires anthropic-beta header (NPE if missing)
-    kwargs["default_headers"] = {"anthropic-beta": "context-1m-2025-08-07"}
-    return Anthropic(**kwargs)
+CONFIGURE_STAGE = "configure"
+
+
+def _format_conversation(messages: list[dict[str, str]]) -> str:
+    """Serialize interactive messages for provider-agnostic invocation."""
+    role_labels = {"user": "User", "assistant": "Assistant"}
+    parts = []
+    for msg in messages:
+        role = role_labels.get(msg.get("role", ""), msg.get("role", "message").title())
+        content = msg.get("content", "").strip()
+        parts.append(f"{role}:\n{content}")
+    return "\n\n".join(parts)
+
+
+def _build_configurator_prompt(messages: list[dict[str, str]]) -> str:
+    transcript = _format_conversation(messages)
+    return (
+        "Continue the following interactive configuration conversation. "
+        "Respond only as the assistant. Ask clarifying questions if needed; "
+        "when the configuration is ready, include the complete YAML block as "
+        "specified in the system instructions.\n\n"
+        f"Conversation so far:\n\n{transcript}"
+    )
+
+
+def _response_text(response: Any) -> str:
+    return extract_text_from_response(getattr(response, "content", response))
+
+
+def _is_transient_provider_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "502",
+            "503",
+            "504",
+            "529",
+            "rate limit",
+            "rate_limit",
+            "timeout",
+            "timed out",
+            "temporarily unavailable",
+        )
+    )
+
+
+def _select_configure_provider() -> tuple[str, Any, Any]:
+    """Select the configured provider for the standalone configurator stage."""
+    from src.agents.providers import get_registry
+
+    registry = get_registry()
+    provider_name = registry.get_stage_provider_name(CONFIGURE_STAGE)
+    return provider_name, registry.get(provider_name), registry
+
+
+def _invoke_configurator_prompt(system_prompt: str, prompt: str) -> str:
+    """Invoke a configure-stage prompt with capability-ranked fallbacks."""
+    import time
+
+    primary_name, primary_llm, registry = _select_configure_provider()
+    providers = [(primary_name, primary_llm)]
+    providers.extend(registry.get_fallback_chain(CONFIGURE_STAGE, exclude=primary_name))
+    last_error: Exception | None = None
+
+    for provider_index, (provider_name, llm) in enumerate(providers):
+        max_retries = 3 if provider_index == 0 else 1
+        for attempt in range(1, max_retries + 1):
+            try:
+                resp = llm.invoke(build_messages(system_prompt, prompt))
+                return _response_text(resp)
+            except Exception as exc:
+                last_error = exc
+                if _is_transient_provider_error(exc) and attempt < max_retries:
+                    wait = attempt * 5
+                    print(
+                        f"\n  Provider {provider_name} transient error, retrying in {wait}s... "
+                        f"({attempt}/{max_retries})"
+                    )
+                    time.sleep(wait)
+                    continue
+                break
+
+        if provider_index < len(providers) - 1:
+            print(
+                f"\n  Provider {provider_name} failed, trying fallback... "
+                f"({sanitize_error(last_error) if last_error else 'unknown error'})"
+            )
+
+    if last_error is not None:
+        raise RuntimeError(
+            f"All configure providers failed. Last error: {sanitize_error(last_error)}"
+        ) from last_error
+    raise RuntimeError("No configure provider is available")
+
+
+def _invoke_configurator(system_prompt: str, messages: list[dict[str, str]]) -> str:
+    """Invoke the configure-stage model for the interactive conversation."""
+    return _invoke_configurator_prompt(system_prompt, _build_configurator_prompt(messages))
 
 
 def _load_env() -> None:
@@ -473,13 +557,10 @@ def _offer_seed() -> None:
 def run_conversation(reset: bool = False, no_history: bool = False) -> None:
     """Main conversation loop."""
     _load_env()
-    client = _build_client()
-    model = os.getenv("CLAUDE_MODEL", "claude-opus-4-6")
 
     current_config = _load_current_config()
     is_adjustment = current_config is not None and not reset
 
-    # Anthropic uses system as a separate parameter, not in messages
     system_parts = [SYSTEM_PROMPT]
 
     # Load research history summary from latest successful run
@@ -541,35 +622,12 @@ def run_conversation(reset: bool = False, no_history: bool = False) -> None:
 
         messages.append({"role": "user", "content": user_input})
 
-        MAX_RETRIES = 3
         reply = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                # Use streaming to prevent proxy timeout on long responses
-                collected: list[str] = []
-                with client.messages.stream(
-                    model=model,
-                    system=[{"type": "text", "text": system_prompt}],
-                    messages=messages,
-                    max_tokens=32768,
-                    temperature=0.3,
-                ) as stream:
-                    for text in stream.text_stream:
-                        collected.append(text)
-                reply = "".join(collected)
-                break
-            except Exception as exc:
-                exc_str = str(exc)
-                is_transient = any(code in exc_str for code in ("502", "503", "529"))
-                if is_transient and attempt < MAX_RETRIES:
-                    wait = attempt * 5
-                    print(f"\n  Upstream error, retrying in {wait}s... ({attempt}/{MAX_RETRIES})")
-                    import time
-                    time.sleep(wait)
-                    continue
-                print(f"\nAPI error: {exc}")
-                messages.pop()
-                break
+        try:
+            reply = _invoke_configurator(system_prompt, messages)
+        except Exception as exc:
+            print(f"\nAPI error: {sanitize_error(exc)}")
+            messages.pop()
 
         if reply is None:
             continue

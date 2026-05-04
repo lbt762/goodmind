@@ -35,11 +35,76 @@ from src.nodes.memory import memory_node
 from src.nodes.search import search_node
 from src.output import markdown_node
 from src.model_selection import consume_pending_selections
-from src.workspace_runtime import complete_action, legacy_state, merge_legacy_update
-from src.workspace_state import WorkspaceState
+from src.workspace_reducer import apply_workspace_patch
+from src.workspace_runtime import (
+    complete_action,
+    compute_quality,
+    legacy_state,
+    merge_legacy_update,
+)
+from src.workspace_state import WorkspacePatch, WorkspaceState
 
 # Compatibility alias for nodes that import PipelineState for type checking.
 PipelineState = WorkspaceState
+
+
+def _extract_workspace_patches(update: dict[str, Any] | None) -> list[WorkspacePatch]:
+    if not isinstance(update, dict):
+        return []
+    raw_patches = update.pop("_workspace_patches", []) or []
+    if isinstance(raw_patches, dict):
+        raw_patches = [raw_patches]
+    if not isinstance(raw_patches, list):
+        return []
+    return [patch for patch in raw_patches if isinstance(patch, dict)]
+
+
+def _apply_workspace_patches(
+    state: WorkspaceState,
+    patches: list[WorkspacePatch],
+) -> dict[str, Any]:
+    if not patches:
+        return {}
+
+    full_update: dict[str, Any] = {}
+    graph_update: dict[str, Any] = {}
+    patch_history_delta: list[dict[str, Any]] = []
+    work_items_delta: list[dict[str, Any]] = []
+    for patch in patches:
+        patch_state = {**state, **full_update}
+        patch_update = apply_workspace_patch(patch_state, patch)
+        previous_work_items = list(patch_state.get("work_items", []))
+        for key, value in patch_update.items():
+            if key == "patch_history":
+                patch_history_delta.extend(value)
+                full_update[key] = [
+                    *patch_state.get("patch_history", []),
+                    *value,
+                ]
+            elif key == "work_items":
+                next_items = list(value)
+                if next_items[:len(previous_work_items)] == previous_work_items:
+                    work_items_delta.extend(next_items[len(previous_work_items):])
+                else:
+                    work_items_delta.extend(next_items)
+                full_update[key] = next_items
+            else:
+                full_update[key] = value
+                graph_update[key] = value
+
+    updated_state = {**state, **full_update}
+    graph_update["quality"] = compute_quality(
+        legacy_state(updated_state),
+        updated_state.get("quality", {}),
+        issues=updated_state.get("issues", {}),
+        sections=updated_state.get("sections", {}),
+        evidence_links=updated_state.get("evidence_links", {}),
+    )
+    if patch_history_delta:
+        graph_update["patch_history"] = patch_history_delta
+    if work_items_delta:
+        graph_update["work_items"] = work_items_delta
+    return graph_update
 
 
 def _wrap_legacy_node(
@@ -54,7 +119,10 @@ def _wrap_legacy_node(
         result = fn(legacy, config)
         if asyncio.iscoroutine(result):
             result = await result
-        update = merge_legacy_update(state, result or {}, node=name)
+        result = result or {}
+        patches = _extract_workspace_patches(result)
+        update = merge_legacy_update(state, result, node=name)
+        update.update(_apply_workspace_patches({**state, **update}, patches))
         update.update(consume_pending_selections({**state, **update}, config))
         update.update(complete_action({**state, **update}, complete_as or name))
         return update
@@ -125,12 +193,20 @@ async def _verify_draft_node(
     _attach_workspace(config, state)
     legacy = legacy_state(state)
     verify_result = await verify_node(legacy, config)
+    patches = _extract_workspace_patches(verify_result)
     merged = merge_legacy_update(state, verify_result, node="verify")
-    chain_result = chain_check_node(legacy_state({**state, **merged}), config)
-    merged = merge_legacy_update({**state, **merged}, chain_result, node="chain_check")
+    verification_state = verify_result.get("verification_state") or {}
+    if verification_state.get("complete"):
+        chain_result = chain_check_node(legacy_state({**state, **merged}), config)
+        merged = merge_legacy_update({**state, **merged}, chain_result, node="chain_check")
+    merged.update(_apply_workspace_patches({**state, **merged}, patches))
     update = dict(merged)
     update.update(consume_pending_selections({**state, **update}, config))
-    update.update(complete_action({**state, **update}, "verify_draft"))
+    update.update(complete_action(
+        {**state, **update},
+        "verify_draft",
+        advance_iteration=bool(verification_state.get("complete")),
+    ))
     return update
 
 
@@ -155,7 +231,9 @@ async def _review_node(
         for angle in angles
     ])
     reviews: list[dict[str, Any]] = []
+    patches: list[WorkspacePatch] = []
     for result in results:
+        patches.extend(_extract_workspace_patches(result))
         reviews.extend(result.get("reviews", []))
     update_payload = {
         "reviews": reviews,
@@ -163,6 +241,7 @@ async def _review_node(
         "critique_product": reviews[1]["text"] if len(reviews) >= 2 else "",
     }
     update = merge_legacy_update(state, update_payload, node="review")
+    update.update(_apply_workspace_patches({**state, **update}, patches))
     update.update(consume_pending_selections({**state, **update}, config))
     update.update(complete_action({**state, **update}, "review"))
     return update
@@ -175,11 +254,13 @@ async def _finalize_workspace_node(
     _attach_workspace(config, state)
     legacy = legacy_state(state)
     final_result = await finalize_node(legacy, config)
+    patches = _extract_workspace_patches(final_result)
     merged = merge_legacy_update(state, final_result, node="finalize")
     audit_result = await coverage_audit_node(legacy_state({**state, **merged}), config)
     merged = merge_legacy_update({**state, **merged}, audit_result, node="coverage_audit")
     md_result = await markdown_node(legacy_state({**state, **merged}), config)
     merged = merge_legacy_update({**state, **merged}, md_result, node="markdown")
+    merged.update(_apply_workspace_patches({**state, **merged}, patches))
     update = dict(merged)
     update.update(consume_pending_selections({**state, **update}, config))
     update.update(complete_action({**state, **update}, "finalize"))

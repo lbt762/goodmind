@@ -11,7 +11,7 @@ from langchain_core.runnables import RunnableConfig
 from src.agents.providers import get_registry
 from src.nodes.coverage_audit import _sample_citation_contexts
 from src.project import get_prompt, get_role_config
-from src.utils import build_messages, format_evidence_table
+from src.utils import ainvoke_with_stage_fallbacks, build_messages, format_evidence_table
 
 
 _CFG = get_role_config("planner")
@@ -104,28 +104,14 @@ async def self_refine_node(
 
     provider = selection["provider"] if workspace else registry.get_stage_provider_name("self_refine")
 
-    def _is_connection_error(e: Exception) -> bool:
-        return "Connection error" in str(e) or "APIConnectionError" in type(e).__name__
-
     async def _invoke_with_retry():
-        last_err = None
-        for attempt in range(3):
-            try:
-                return await llm.ainvoke(messages)
-            except Exception as e:
-                if not _is_connection_error(e):
-                    raise
-                last_err = e
-                if attempt < 2:
-                    wait = 4 * (2 ** attempt)
-                    await asyncio.sleep(wait)
-
-        for fb_name, fb_llm in registry.get_fallback_chain("self_refine", exclude=provider):
-            try:
-                return await fb_llm.ainvoke(messages)
-            except Exception:
-                continue
-        raise last_err
+        return await ainvoke_with_stage_fallbacks(
+            primary=lambda: llm.ainvoke(messages),
+            fallback_factory=lambda fb_llm: fb_llm.ainvoke(messages),
+            registry=registry,
+            stage="self_refine",
+            provider=provider,
+        )
 
     resp = await _invoke_with_retry()
     return {"draft": resp.content}

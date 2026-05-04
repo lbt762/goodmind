@@ -394,7 +394,7 @@ class ProviderRegistry:
         self._tags: dict[str, list[str]] = {}
         self._context_windows: dict[str, int] = {}
         self._available: set[str] = set()
-        self._fallback_name: str = "gpt"
+        self._fallback_name: str | None = None
 
         # Build capability score lookup: {capability: {model: score}}
         self._capability_scores: dict[str, dict[str, float]] = {}
@@ -403,15 +403,26 @@ class ProviderRegistry:
                 item["model"]: item["score"] for item in rankings
             }
 
-        # Build GPT first (always required, used as fallback)
+        # Prefer GPT as fallback when configured, but do not require it.
+        # Some deployments only configure Claude/Gemini/Mimo/etc.; model
+        # selection should still use whatever providers are actually available.
         gpt_cfg = model_defs.get("gpt")
         if gpt_cfg:
-            self._instances["gpt"] = _build_openai(gpt_cfg)
             self._tags["gpt"] = _resolve_tags(gpt_cfg)
             self._context_windows["gpt"] = _resolve_context_window(gpt_cfg)
-            self._available.add("gpt")
+            if _is_available(gpt_cfg):
+                try:
+                    self._instances["gpt"] = _build_openai(gpt_cfg)
+                    self._available.add("gpt")
+                    self._fallback_name = "gpt"
+                except Exception as e:
+                    import logging
+                    from src.security import sanitize_error
+                    logging.getLogger(__name__).warning(
+                        f"Failed to build provider 'gpt': {sanitize_error(e)}"
+                    )
 
-        fallback = self._instances.get("gpt")
+        fallback = self._instances.get(self._fallback_name) if self._fallback_name else None
 
         # Build all other providers (skip _comment keys)
         for name, cfg in model_defs.items():
@@ -436,6 +447,9 @@ class ProviderRegistry:
             try:
                 self._instances[name] = builder(cfg)
                 self._available.add(name)
+                if self._fallback_name is None:
+                    self._fallback_name = name
+                    fallback = self._instances[name]
             except Exception as e:
                 import logging
                 from src.security import sanitize_error
@@ -445,9 +459,18 @@ class ProviderRegistry:
                 if fallback:
                     self._instances[name] = fallback
 
+        if self._fallback_name is None:
+            raise ValueError(
+                "No LLM providers are available. Set at least one provider API key in .env."
+            )
+
     def get(self, name: str) -> Any:
-        """Get a provider instance by name. Falls back to GPT if unknown."""
-        return self._instances.get(name, self._instances.get("gpt"))
+        """Get a provider instance by name. Falls back to the active fallback."""
+        if name in self._instances:
+            return self._instances[name]
+        if self._fallback_name:
+            return self._instances.get(self._fallback_name)
+        return None
 
     def match(self, requirements: dict[str, float], context: str = "") -> str:
         """Match requirements to the best available provider by weighted capability scores.
@@ -462,7 +485,7 @@ class ProviderRegistry:
         from src.policy import get_policy
         policy = get_policy()
 
-        best_name = self._fallback_name
+        best_name = self._fallback_name or "gpt"
         best_score = 0.0
         all_scores = {}
 
@@ -604,6 +627,8 @@ class ProviderRegistry:
             is_avail = name in self._available
             desc = _desc(self._instances[name])
             status = "active" if is_avail else "fallback→gpt"
+            if not is_avail:
+                status = f"fallback->{self._fallback_name or 'none'}"
             result[name] = f"{desc} [{','.join(tags)}] ({status})"
         return result
 

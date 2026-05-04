@@ -35,6 +35,7 @@ IssueStatus = Literal["open", "assigned", "resolved", "waived"]
 PatchOpName = Literal[
     "create_artifact",
     "create_section",
+    "update_artifact",
     "update_section_content",
     "replace_section_evidence_links",
     "create_issue",
@@ -168,6 +169,8 @@ class QualitySnapshot(TypedDict, total=False):
     has_deep_analysis: bool
     has_draft: bool
     has_verification: bool
+    verification_complete: bool
+    verification_progress: dict[str, Any]
     review_count: int
     has_final_plan: bool
     coverage_pct: float
@@ -266,6 +269,7 @@ def create_initial_workspace(
         "deep_analysis": "",
         "draft": "",
         "verification_report": "",
+        "verification_state": {},
         "reviews": [],
         "critique_technical": "",
         "critique_product": "",
@@ -312,6 +316,8 @@ def create_initial_workspace(
             "has_deep_analysis": False,
             "has_draft": False,
             "has_verification": False,
+            "verification_complete": False,
+            "verification_progress": {},
             "review_count": 0,
             "has_final_plan": False,
             "coverage_pct": 0.0,
@@ -333,6 +339,10 @@ def create_initial_workspace(
                 "max_search_rounds": int(convergence_policy.get("max_search_rounds", 3)),
                 "draft_rounds": 0,
                 "max_draft_rounds": int(convergence_policy.get("max_draft_rounds", 3)),
+                "verification_batches": 0,
+                "max_verification_batches": int(
+                    convergence_policy.get("max_verification_batches", 12)
+                ),
             },
         },
         "configuration": {

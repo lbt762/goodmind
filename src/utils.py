@@ -1,7 +1,9 @@
 import hashlib
 import re
 import sys
+import asyncio
 from datetime import datetime, timezone
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.messages import HumanMessage
@@ -71,6 +73,99 @@ def normalize_openai_base_url(base_url: str) -> str:
     if normalized.endswith("/v1"):
         return normalized
     return f"{normalized}/v1"
+
+
+def is_provider_fallback_error(exc: Exception) -> bool:
+    """Return true when a provider failure should try another configured LLM.
+
+    Some OpenAI-compatible distributors report unavailable models/channels as
+    HTTP 503 InternalServerError. Retrying the same model does not help, but a
+    stage-level fallback often can continue the run.
+    """
+    text = f"{type(exc).__name__}: {exc}".lower()
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (408, 409, 429, 500, 502, 503, 504, 529):
+        return True
+    return any(
+        marker in text
+        for marker in (
+            "apiconnectionerror",
+            "api connection",
+            "connection error",
+            "internalservererror",
+            "ratelimiterror",
+            "timeout",
+            "timed out",
+            "temporarily unavailable",
+            "service unavailable",
+            "upstream",
+            "model_not_found",
+            "model not found",
+            "no available channel",
+            "no such model",
+            "rate limit",
+            "502",
+            "503",
+            "504",
+            "529",
+        )
+    )
+
+
+async def ainvoke_with_stage_fallbacks(
+    *,
+    primary: Callable[[], Awaitable[Any]],
+    fallback_factory: Callable[[Any], Awaitable[Any]],
+    registry: Any,
+    stage: str,
+    provider: str,
+    attempts: int = 3,
+    retry_base_seconds: int = 4,
+    log_prefix: str | None = None,
+) -> Any:
+    """Retry a primary provider, then try capability-ranked stage fallbacks."""
+    last_err: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            return await primary()
+        except Exception as exc:
+            if not is_provider_fallback_error(exc):
+                raise
+            last_err = exc
+            if attempt < attempts - 1:
+                wait = retry_base_seconds * (2 ** attempt)
+                if log_prefix:
+                    print(
+                        f"[WARN] {log_prefix}: provider error, retrying in {wait}s...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                await asyncio.sleep(wait)
+
+    if log_prefix:
+        print(
+            f"[WARN] {log_prefix}: primary {provider} failed, trying fallbacks",
+            file=sys.stderr,
+            flush=True,
+        )
+    for fallback_name, fallback_llm in registry.get_fallback_chain(stage, exclude=provider):
+        try:
+            if log_prefix:
+                print(
+                    f"[INFO] {log_prefix}: trying {fallback_name}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return await fallback_factory(fallback_llm)
+        except Exception as exc:
+            last_err = exc
+            if not is_provider_fallback_error(exc):
+                continue
+            continue
+
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"No fallback provider available for stage '{stage}'")
 
 
 def _has_cjk(text: str) -> bool:

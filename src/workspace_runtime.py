@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
 from typing import Any
 
@@ -58,8 +59,27 @@ def merge_legacy_update(
     normalized workspace fields, and artifacts/quality derived from the changed
     values.
     """
-    current_legacy = legacy_state(workspace)
+    update = {
+        k: v for k, v in (update or {}).items()
+        if k != "_workspace_patches"
+    }
+    previous_legacy = legacy_state(workspace)
+    previous_draft = str(previous_legacy.get("draft") or "")
+    current_legacy = previous_legacy
     current_legacy.update(update)
+    if (
+        "draft" in update
+        and "verification_state" not in update
+        and not _explicit_downstream_state(update)
+        and str(current_legacy.get("draft") or "") != previous_draft
+    ):
+        current_legacy["verification_state"] = {}
+        current_legacy["verification_report"] = ""
+        current_legacy["reviews"] = []
+        current_legacy["critique_technical"] = ""
+        current_legacy["critique_product"] = ""
+        current_legacy["final_plan"] = None
+        current_legacy["final_markdown"] = ""
 
     run = dict(workspace.get("run", {}))
     iteration = int(run.get("iteration", 0))
@@ -173,13 +193,27 @@ def compute_quality(
         blockers.append("short_final_plan_sections")
     if final_plan_section_quality.get("auto_only_section_count", 0):
         blockers.append("auto_only_final_plan_citations")
+    verification_progress = _verification_progress(legacy)
+    verification_stale = _verification_is_stale(legacy, verification_progress)
+    verification_started = bool(verification_progress)
+    verification_complete = bool(verification_progress.get("complete")) or (
+        not verification_started and bool(legacy.get("verification_report"))
+    )
+    if verification_stale:
+        verification_complete = False
+    if verification_started and not verification_complete:
+        blockers.append("stale_verification" if verification_stale else "incomplete_verification")
     issues = issues or {}
     sections = sections or {}
     evidence_links = evidence_links or {}
+    min_review_count = max(2, len(legacy.get("review_angles", []) or []))
+    verification_issues_contextualized = (
+        verification_complete
+        and len(reviews) >= min_review_count
+    )
     open_blocker_count = sum(
         1 for issue in issues.values()
-        if issue.get("status", "open") in {"open", "assigned"}
-        and issue.get("severity") == "blocker"
+        if _issue_blocks_convergence(issue, verification_issues_contextualized)
     )
     if open_blocker_count:
         blockers.append("open_workspace_issues")
@@ -210,7 +244,10 @@ def compute_quality(
         "thin_reports": thin_reports,
         "has_deep_analysis": bool(legacy.get("deep_analysis")),
         "has_draft": bool(legacy.get("draft")),
-        "has_verification": bool(legacy.get("verification_report")),
+        "has_verification": verification_complete,
+        "verification_complete": verification_complete,
+        "verification_progress": verification_progress,
+        "verification_stale": verification_stale,
         "review_count": len(reviews),
         "has_final_plan": bool(legacy.get("final_plan")),
         "coverage_pct": coverage_pct,
@@ -223,7 +260,76 @@ def compute_quality(
         "native_section_coverage_pct": native_section_coverage_pct,
         "section_count": len(sections),
         "evidence_link_count": len(evidence_links),
+}
+
+
+def _verification_progress(legacy: dict[str, Any]) -> dict[str, Any]:
+    progress = legacy.get("verification_state")
+    if not isinstance(progress, dict) or not progress:
+        return {}
+    if not progress.get("mode") and "complete" not in progress:
+        return {}
+    return {
+        "mode": progress.get("mode", ""),
+        "complete": bool(progress.get("complete")),
+        "claim_count": int(progress.get("claim_count", 0) or 0),
+        "verified_count": int(progress.get("verified_count", 0) or 0),
+        "batch_size": int(progress.get("batch_size", 0) or 0),
+        "next_batch_index": int(progress.get("next_batch_index", 0) or 0),
+        "batch_total": int(progress.get("batch_total", 0) or 0),
+        "draft_fingerprint": progress.get("draft_fingerprint", ""),
     }
+
+
+def _explicit_downstream_state(update: dict[str, Any]) -> bool:
+    return any(
+        key in update
+        for key in (
+            "verification_report",
+            "reviews",
+            "critique_technical",
+            "critique_product",
+            "final_plan",
+            "final_markdown",
+        )
+    )
+
+
+def _issue_blocks_convergence(
+    issue: Issue,
+    verification_issues_contextualized: bool,
+) -> bool:
+    if issue.get("status", "open") not in {"open", "assigned"}:
+        return False
+    if issue.get("severity") != "blocker":
+        return False
+    if (
+        verification_issues_contextualized
+        and issue.get("type") in {
+            "verification_unsupported_claim",
+            "verification_unverified_claim",
+        }
+    ):
+        return False
+    return True
+
+
+def _verification_is_stale(
+    legacy: dict[str, Any],
+    progress: dict[str, Any],
+) -> bool:
+    draft = str(legacy.get("draft") or "")
+    if not draft or not progress:
+        return False
+    fingerprint = str(progress.get("draft_fingerprint") or "")
+    return bool(fingerprint) and fingerprint != _draft_fingerprint(draft)
+
+
+def _draft_fingerprint(draft: str) -> str:
+    normalized = "\n".join(
+        line.rstrip() for line in str(draft or "").splitlines()
+    ).strip()
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def _sync_artifacts(
@@ -471,13 +577,19 @@ def _artifact_revision(section_ids: list[str], sections: dict[str, Section]) -> 
     return sum(int(sections.get(sid, {}).get("revision", 0)) for sid in section_ids)
 
 
-def complete_action(workspace: WorkspaceState, node: str) -> dict[str, Any]:
+def complete_action(
+    workspace: WorkspaceState,
+    node: str,
+    *,
+    advance_iteration: bool = True,
+) -> dict[str, Any]:
     """Mark an expert action as completed and increment controller iteration."""
     run = dict(workspace.get("run", {}))
     control = dict(workspace.get("control", {}))
     budget = dict(control.get("budget", {}))
     current_iteration = int(run.get("iteration", 0))
-    run["iteration"] = current_iteration + 1
+    if advance_iteration:
+        run["iteration"] = current_iteration + 1
     run["status"] = "running"
     control["last_action"] = node
     control["next_action"] = "controller"
@@ -485,6 +597,8 @@ def complete_action(workspace: WorkspaceState, node: str) -> dict[str, Any]:
         budget["search_rounds"] = int(budget.get("search_rounds", 0)) + 1
     if node == "draft":
         budget["draft_rounds"] = int(budget.get("draft_rounds", 0)) + 1
+    if node == "verify_draft":
+        budget["verification_batches"] = int(budget.get("verification_batches", 0)) + 1
     control["budget"] = budget
     return {
         "run": run,

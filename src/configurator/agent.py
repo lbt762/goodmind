@@ -52,7 +52,7 @@ async def _propose_patches(
 
     try:
         from src.model_selection import append_selection_to_config, select_llm_for_stage
-        selection = select_llm_for_stage(state, "controller", config)
+        selection = select_llm_for_stage(state, "configure", config)
         llm = selection["llm"]
         append_selection_to_config(config, selection)
     except Exception:

@@ -38,7 +38,13 @@ async def controller_node(
     """Pick the next expert action from shared workspace state."""
     logger = config["configurable"].get("logger")
     legacy = legacy_state(state)
-    quality = compute_quality(legacy, state.get("quality", {}))
+    quality = compute_quality(
+        legacy,
+        state.get("quality", {}),
+        issues=state.get("issues", {}),
+        sections=state.get("sections", {}),
+        evidence_links=state.get("evidence_links", {}),
+    )
     control = dict(state.get("control", {}))
     run = dict(state.get("run", {}))
 
@@ -104,9 +110,33 @@ def _forced_decision(
     control = state.get("control", {})
     iteration = int(state.get("run", {}).get("iteration", 0))
     max_iterations = int(control.get("max_iterations", 12))
+    budget = control.get("budget", {})
+    verification_budget_exhausted = _verification_budget_exhausted(quality, budget)
     if iteration >= max_iterations:
+        if _verification_stale_or_incomplete(quality):
+            if verification_budget_exhausted:
+                return _verification_budget_exhausted_decision()
+            return {
+                "action": "verify_draft",
+                "rationale": (
+                    "Maximum iterations reached, but the draft has changed "
+                    "since the last verification. Running one bounded "
+                    "verification pass before terminal routing."
+                ),
+                "stop_reason": "",
+            }
+        if _needs_review_for_verification_blockers(state, quality):
+            return {
+                "action": "review",
+                "rationale": (
+                    "Maximum iterations reached after verification exposed "
+                    "claim blockers, but no review has contextualized them. "
+                    "Running review before deciding whether to finalize."
+                ),
+                "stop_reason": "",
+            }
         if (
-            control.get("last_action") in {"draft", "review"}
+            control.get("last_action") in {"draft", "review", "verify_draft"}
             and _ready_to_finalize(state, quality)
         ):
             return {
@@ -135,7 +165,6 @@ def _forced_decision(
             "stop_reason": "max_iterations",
         }
 
-    budget = control.get("budget", {})
     if int(budget.get("search_rounds", 0)) >= int(budget.get("max_search_rounds", 3)):
         if quality.get("total_evidence", 0) == 0:
             return {
@@ -143,8 +172,34 @@ def _forced_decision(
                 "rationale": "Search budget is exhausted and no evidence was collected.",
                 "stop_reason": "search_budget_exhausted",
             }
+    if verification_budget_exhausted:
+        return _verification_budget_exhausted_decision()
 
     return None
+
+
+def _verification_budget_exhausted(
+    quality: dict[str, Any],
+    budget: dict[str, Any],
+) -> bool:
+    verification_progress = quality.get("verification_progress") or {}
+    return (
+        bool(verification_progress)
+        and not verification_progress.get("complete")
+        and int(budget.get("verification_batches", 0))
+        >= int(budget.get("max_verification_batches", 12))
+    )
+
+
+def _verification_budget_exhausted_decision() -> ControllerDecision:
+    return {
+        "action": "fail",
+        "rationale": (
+            "Verification batch budget is exhausted before all draft "
+            "claims were checked."
+        ),
+        "stop_reason": "verification_budget_exhausted",
+    }
 
 
 def _ready_to_finalize(
@@ -152,6 +207,7 @@ def _ready_to_finalize(
     quality: dict[str, Any],
 ) -> bool:
     legacy = legacy_state(state)
+    min_reviews = _min_review_count(legacy)
     return (
         quality.get("total_evidence", 0) >= 3
         and _evidence_has_verification(legacy)
@@ -160,7 +216,9 @@ def _ready_to_finalize(
         and quality.get("has_deep_analysis")
         and quality.get("has_draft")
         and quality.get("has_verification")
-        and quality.get("review_count", 0) >= 2
+        and quality.get("verification_complete")
+        and not quality.get("verification_stale")
+        and quality.get("review_count", 0) >= min_reviews
     )
 
 
@@ -244,6 +302,11 @@ def _allowed_actions(
         "low_relevance_citations",
         "auto_only_final_plan_citations",
     }
+    verification_blockers = _has_open_issue_type(state, {
+        "verification_unsupported_claim",
+        "verification_unverified_claim",
+    })
+    min_reviews = _min_review_count(legacy)
     if (
         quality.get("has_final_plan")
         and quality.get("coverage_pct", 0.0) >= coverage_threshold
@@ -270,15 +333,30 @@ def _allowed_actions(
         actions.append("analyze")
     if not quality.get("has_draft"):
         actions.append("draft")
-    if not quality.get("has_verification"):
+    verification_complete = bool(quality.get("verification_complete"))
+    if quality.get("verification_stale"):
+        verification_complete = False
+    if not verification_complete:
         actions.append("verify_draft")
-    if quality.get("review_count", 0) < max(2, len(legacy.get("review_angles", []))):
+    if (
+        verification_complete
+        and quality.get("review_count", 0) < min_reviews
+    ):
         actions.append("review")
+        if verification_blockers:
+            actions.append("draft")
+    if (
+        verification_complete
+        and verification_blockers
+        and quality.get("review_count", 0) >= min_reviews
+    ):
+        if quality.get("open_blocker_count", 0):
+            actions.append("draft")
 
     if (
         quality.get("has_draft")
-        and quality.get("has_verification")
-        and quality.get("review_count", 0) >= 2
+        and verification_complete
+        and quality.get("review_count", 0) >= min_reviews
         and not quality.get("thin_reports")
     ):
         if (
@@ -356,3 +434,39 @@ def _evidence_has_verification(legacy: dict[str, Any]) -> bool:
         "url_verified" in item or "source_tier" in item for item in table
         if isinstance(item, dict)
     )
+
+
+def _min_review_count(legacy: dict[str, Any]) -> int:
+    return max(2, len(legacy.get("review_angles", []) or []))
+
+
+def _verification_stale_or_incomplete(quality: dict[str, Any]) -> bool:
+    return bool(quality.get("verification_stale")) or (
+        bool(quality.get("verification_progress"))
+        and not bool(quality.get("verification_complete"))
+    )
+
+
+def _needs_review_for_verification_blockers(
+    state: WorkspaceState,
+    quality: dict[str, Any],
+) -> bool:
+    legacy = legacy_state(state)
+    return (
+        bool(quality.get("verification_complete"))
+        and _has_open_issue_type(state, {
+            "verification_unsupported_claim",
+            "verification_unverified_claim",
+        })
+        and int(quality.get("review_count", 0) or 0) < _min_review_count(legacy)
+    )
+
+
+def _has_open_issue_type(state: WorkspaceState, issue_types: set[str]) -> bool:
+    for issue in (state.get("issues", {}) or {}).values():
+        if (
+            issue.get("type") in issue_types
+            and issue.get("status", "open") in {"open", "assigned"}
+        ):
+            return True
+    return False

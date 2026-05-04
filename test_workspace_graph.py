@@ -5,12 +5,16 @@ new shared workspace shape can be initialized, merged, and routed.
 """
 
 import asyncio
+import hashlib
 from types import SimpleNamespace
 
 from src.agents.finalizer import _ground_sections_with_evidence
 from src.agents.finalizer import _normalize_section_title
 from src.agents.meta_planner import _resolve_planning_policy
 from src.agents.planner import _final_document_title_policy
+from src.agents.verifier import _extract_claims_from_draft
+from src.agents.verifier import _merge_batch_verdicts
+from src.agents.verifier import _new_progress
 from src.agents.controller import controller_node
 from src.agents.controller import _allowed_actions
 from src.agents.controller import _forced_decision
@@ -19,11 +23,19 @@ from src.context import ContextPacketBuilder
 from src.logger import RunLogger
 from src.model_selection import append_selection_to_config, consume_pending_selections
 from src.nodes.coverage_audit import _audit_final_plan_sections
+from src.graph import _apply_workspace_patches
+from src.graph import _extract_workspace_patches
+from src.workspace_patches import build_final_plan_patch
+from src.workspace_patches import build_review_patch
+from src.workspace_patches import build_verification_batch_patch
+from src.workspace_patches import build_verification_manifest_patch
+from src.workspace_patches import build_verification_patch
 from src.workspace_runtime import merge_legacy_update
 from src.workspace_runtime import compute_quality
 from src.workspace_state import create_initial_workspace
 from src.workspace_reducer import apply_workspace_patch
 from src.workspace_prompts import build_workspace_prompt
+from src.workspace_runtime import complete_action
 
 
 class _RewriteLLM:
@@ -40,6 +52,11 @@ class _RewriteLLM:
 class _MemoryLogger:
     def log_event(self, *args, **kwargs):
         return None
+
+
+def _draft_fingerprint(text: str) -> str:
+    normalized = "\n".join(line.rstrip() for line in str(text or "").splitlines()).strip()
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 def test_workspace_merge() -> None:
@@ -168,6 +185,539 @@ def test_workspace_patch_updates_section_and_rejects_stale_revision() -> None:
     state.update(update)
     assert state["sections"][sid]["content"].startswith("Updated content")
     assert any(i["type"] == "merge_conflict" for i in state["issues"].values())
+
+
+def test_workspace_patch_updates_artifact() -> None:
+    state = create_initial_workspace(run_id="run-artifact-patch-test", topic="topic", constraints="constraints")
+    patch = {
+        "patch_id": "patch-artifact",
+        "author": "unit-test",
+        "base_revisions": {},
+        "ops": [
+            {
+                "op": "create_artifact",
+                "value": {
+                    "id": "artifact-1",
+                    "type": "draft",
+                    "title": "Draft",
+                    "content": "Original",
+                    "summary": "Original",
+                    "status": "active",
+                    "created_by": "unit-test",
+                    "iteration": 0,
+                    "evidence_ids": [],
+                    "metadata": {},
+                    "section_ids": [],
+                    "revision": 0,
+                    "provenance": {},
+                },
+            },
+            {
+                "op": "update_artifact",
+                "target_type": "artifact",
+                "target_id": "artifact-1",
+                "value": {"summary": "Updated", "section_ids": ["section-1"]},
+            },
+        ],
+    }
+    state.update(apply_workspace_patch(state, patch))
+    artifact = state["artifacts"]["artifact-1"]
+    assert artifact["summary"] == "Updated"
+    assert artifact["section_ids"] == ["section-1"]
+    assert artifact["revision"] == 1
+
+
+def test_final_plan_patch_creates_sections_links_and_issues() -> None:
+    state = create_initial_workspace(run_id="run-final-patch-test", topic="topic", constraints="constraints")
+    plan = {
+        "sections": [
+            {
+                "title": "Decision A",
+                "content": "Body-native citation supports this decision [E001].",
+                "key_findings": [],
+            },
+            {
+                "title": "Decision B",
+                "content": "Section evidence: [E002]\n\nThis body is uncited.",
+                "key_findings": [],
+            },
+        ]
+    }
+    patch = build_final_plan_patch(state, plan=plan, iteration=0)
+    state.update(apply_workspace_patch(state, patch))
+    final_artifact = state["artifacts"]["000-final-plan-final-plan"]
+    assert len(final_artifact["section_ids"]) == 2
+    supported = [
+        s for s in state["sections"].values()
+        if s["title"] == "Decision A"
+    ][0]
+    unsupported = [
+        s for s in state["sections"].values()
+        if s["title"] == "Decision B"
+    ][0]
+    assert supported["evidence_ids"] == ["E001"]
+    assert unsupported["evidence_ids"] == []
+    assert any(
+        link["target_id"] == supported["id"] and link["cited_in_body"]
+        for link in state["evidence_links"].values()
+    )
+    assert any(
+        issue["type"] == "missing_native_citation"
+        and issue["target_id"] == unsupported["id"]
+        for issue in state["issues"].values()
+    )
+
+
+def test_review_and_verification_patches_create_first_class_artifacts() -> None:
+    state = create_initial_workspace(run_id="run-review-verify-patch-test", topic="topic", constraints="constraints")
+    state.update(merge_legacy_update(
+        state,
+        {
+            "draft": "Draft body cites [E001].",
+            "evidence_table": [{"eid": "E001"}],
+        },
+        node="test",
+    ))
+    review_patch = build_review_patch(
+        state,
+        angle="Evidence Review",
+        text="Missing evidence coverage in one claim.",
+        iteration=0,
+    )
+    verify_patch = build_verification_patch(
+        state,
+        text="One claim is unsupported by the cited evidence.",
+        iteration=0,
+    )
+    state.update(apply_workspace_patch(state, review_patch))
+    state.update(apply_workspace_patch(state, verify_patch))
+    assert any(a["type"] == "review" for a in state["artifacts"].values())
+    assert any(a["type"] == "verification" for a in state["artifacts"].values())
+    assert any(
+        s["created_by"].startswith("review:")
+        and s["metadata"]["legacy_projection"] is False
+        for s in state["sections"].values()
+    )
+    assert any(
+        s["created_by"] == "verify"
+        and s["metadata"]["legacy_projection"] is False
+        for s in state["sections"].values()
+    )
+    assert any(i["type"] == "review_evidence_concern" for i in state["issues"].values())
+    assert any(i["type"] == "verification_unsupported_claim" for i in state["issues"].values())
+
+
+def test_verifier_extracts_deterministic_claim_manifest() -> None:
+    draft = """# Decision A
+
+Because the benchmark reports lower latency, choose option A [E001].
+
+# Decision B
+
+The deployment requires 3 stages and a rollback gate.
+"""
+    claims = _extract_claims_from_draft(draft)
+    assert [claim["claim_id"] for claim in claims] == ["C001", "C002"]
+    assert claims[0]["section"] == "Decision A"
+    assert claims[0]["evidence_ids"] == ["E001"]
+    assert claims[1]["section"] == "Decision B"
+
+
+def test_partial_verification_state_does_not_count_as_complete() -> None:
+    state = create_initial_workspace(run_id="run-verification-progress-test", topic="topic", constraints="constraints")
+    draft = "Claim one [E001]. Claim two [E002]."
+    claims = [
+        {
+            "claim_id": "C001",
+            "section": "Draft",
+            "text": "Claim one [E001].",
+            "evidence_ids": ["E001"],
+            "status": "pending",
+        },
+        {
+            "claim_id": "C002",
+            "section": "Draft",
+            "text": "Claim two [E002].",
+            "evidence_ids": ["E002"],
+            "status": "pending",
+        },
+    ]
+    progress = _new_progress(
+        claims=claims,
+        draft_fingerprint=_draft_fingerprint(draft),
+        batch_size=1,
+        complete=False,
+    )
+    progress = _merge_batch_verdicts(
+        progress,
+        [
+            {
+                "claim_id": "C001",
+                "section": "Draft",
+                "claim": "Claim one [E001].",
+                "verdict": "SUPPORTED",
+                "evidence_ids": ["E001"],
+                "reason": "Supported.",
+            }
+        ],
+        batch_index=0,
+    )
+    state.update(merge_legacy_update(
+        state,
+        {
+            "perspectives": [{"name": "Perspective A"}],
+            "queries": [{"perspective": "Perspective A", "text": "query"}],
+            "evidence_table": [
+                {"eid": "E001", "source_tier": "web"},
+                {"eid": "E002", "source_tier": "web"},
+                {"eid": "E003", "source_tier": "web"},
+            ],
+            "reports": [
+                {
+                    "perspective": "Perspective A",
+                    "text": "Report body " + ("detail " * 90) + "[E001].",
+                    "is_thin": False,
+                }
+            ],
+            "deep_analysis": "analysis",
+            "draft": draft,
+            "verification_state": progress,
+            "verification_report": "",
+        },
+        node="test",
+    ))
+    assert state["quality"]["has_verification"] is False
+    assert state["quality"]["verification_progress"]["verified_count"] == 1
+    assert "incomplete_verification" in state["quality"]["blockers"]
+    actions = _allowed_actions(state, state["quality"])
+    assert "verify_draft" in actions
+    assert "review" not in actions
+
+
+def test_complete_verification_state_counts_as_verified() -> None:
+    state = create_initial_workspace(run_id="run-verification-complete-test", topic="topic", constraints="constraints")
+    draft = "Claim one [E001]."
+    claims = [
+        {
+            "claim_id": "C001",
+            "section": "Draft",
+            "text": "Claim one [E001].",
+            "evidence_ids": ["E001"],
+            "status": "pending",
+        }
+    ]
+    progress = _new_progress(
+        claims=claims,
+        draft_fingerprint=_draft_fingerprint(draft),
+        batch_size=1,
+        complete=False,
+    )
+    progress = _merge_batch_verdicts(
+        progress,
+        [
+            {
+                "claim_id": "C001",
+                "section": "Draft",
+                "claim": "Claim one [E001].",
+                "verdict": "SUPPORTED",
+                "evidence_ids": ["E001"],
+                "reason": "Supported.",
+            }
+        ],
+        batch_index=0,
+    )
+    state.update(merge_legacy_update(
+        state,
+        {
+            "evidence_table": [{"eid": "E001", "source_tier": "web"}],
+            "draft": draft,
+            "verification_state": progress,
+            "verification_report": progress["summary"],
+        },
+        node="test",
+    ))
+    assert state["quality"]["has_verification"] is True
+    assert state["quality"]["verification_complete"] is True
+    assert "incomplete_verification" not in state["quality"]["blockers"]
+
+
+def test_partial_verification_batch_does_not_advance_global_iteration() -> None:
+    state = create_initial_workspace(run_id="run-verification-budget-test", topic="topic", constraints="constraints")
+    update = complete_action(state, "verify_draft", advance_iteration=False)
+    assert update["run"]["iteration"] == 0
+    assert update["control"]["budget"]["verification_batches"] == 1
+    update = complete_action({**state, **update}, "verify_draft", advance_iteration=True)
+    assert update["run"]["iteration"] == 1
+    assert update["control"]["budget"]["verification_batches"] == 2
+
+
+def test_verification_manifest_and_batch_patches_create_claim_issues() -> None:
+    state = create_initial_workspace(run_id="run-verification-batch-patch-test", topic="topic", constraints="constraints")
+    draft = "Draft body cites [E001]."
+    state.update(merge_legacy_update(
+        state,
+        {
+            "draft": draft,
+            "evidence_table": [{"eid": "E001"}],
+        },
+        node="test",
+    ))
+    claims = _extract_claims_from_draft(draft)
+    manifest_patch = build_verification_manifest_patch(
+        state,
+        claims=claims,
+        draft_fingerprint=_draft_fingerprint(draft),
+        iteration=0,
+        batch_size=1,
+    )
+    batch_patch = build_verification_batch_patch(
+        state,
+        verdicts=[
+            {
+                "claim_id": "C001",
+                "section": "Draft",
+                "claim": "Draft body cites [E001].",
+                "verdict": "UNSUPPORTED",
+                "evidence_ids": ["E001"],
+                "reason": "Evidence does not support the claim.",
+            }
+        ],
+        batch_index=0,
+        iteration=0,
+        complete=True,
+    )
+    state.update(apply_workspace_patch(state, manifest_patch))
+    state.update(apply_workspace_patch(state, batch_patch))
+    assert any(a["type"] == "verification_manifest" for a in state["artifacts"].values())
+    assert any(a["type"] == "verification_batch" for a in state["artifacts"].values())
+    assert any(i["type"] == "verification_unsupported_claim" for i in state["issues"].values())
+    assert any(w["type"] == "rewrite" for w in state["work_items"])
+
+
+def test_controller_routes_completed_verification_blockers_to_review_before_draft() -> None:
+    state = create_initial_workspace(run_id="run-verification-blocker-route-test", topic="topic", constraints="constraints")
+    draft = "Draft body cites [E001]."
+    state.update(merge_legacy_update(
+        state,
+        {
+            "perspectives": [{"name": "Perspective A"}],
+            "queries": [{"perspective": "Perspective A", "text": "query"}],
+            "evidence_table": [
+                {"eid": "E001", "source_tier": "web"},
+                {"eid": "E002", "source_tier": "web"},
+                {"eid": "E003", "source_tier": "web"},
+            ],
+            "reports": [
+                {
+                    "perspective": "Perspective A",
+                    "text": "Report body " + ("detail " * 90) + "[E001].",
+                    "is_thin": False,
+                }
+            ],
+            "deep_analysis": "analysis",
+            "draft": draft,
+        },
+        node="test",
+    ))
+    claims = _extract_claims_from_draft(draft)
+    progress = _new_progress(
+        claims=claims,
+        draft_fingerprint=_draft_fingerprint(draft),
+        batch_size=1,
+        complete=False,
+    )
+    progress = _merge_batch_verdicts(
+        progress,
+        [
+            {
+                "claim_id": "C001",
+                "section": "Draft",
+                "claim": "Draft body cites [E001].",
+                "verdict": "UNSUPPORTED",
+                "evidence_ids": ["E001"],
+                "reason": "Evidence does not support the claim.",
+            }
+        ],
+        batch_index=0,
+    )
+    state.update(merge_legacy_update(
+        state,
+        {
+            "verification_state": progress,
+            "verification_report": progress["summary"],
+        },
+        node="test",
+    ))
+    state.update(apply_workspace_patch(
+        state,
+        build_verification_batch_patch(
+            state,
+            verdicts=list(progress["verdicts"].values()),
+            batch_index=0,
+            iteration=0,
+            complete=True,
+        ),
+    ))
+    state["quality"] = compute_quality(
+        state["legacy"],
+        state["quality"],
+        issues=state["issues"],
+        sections=state["sections"],
+        evidence_links=state["evidence_links"],
+    )
+    actions = _allowed_actions(state, state["quality"])
+    assert "draft" in actions
+    assert actions[0] == "review"
+    assert "review" in actions
+    assert "finalize" not in actions
+
+
+def test_reviewed_verification_blockers_can_finalize_with_caveats() -> None:
+    state = create_initial_workspace(run_id="run-reviewed-verification-blockers-test", topic="topic", constraints="constraints")
+    draft = "Draft body cites [E001]."
+    state.update(merge_legacy_update(
+        state,
+        {
+            "perspectives": [{"name": "Perspective A"}],
+            "review_angles": [{"name": "Evidence Review"}, {"name": "Decision Review"}],
+            "queries": [{"perspective": "Perspective A", "text": "query"}],
+            "evidence_table": [
+                {"eid": "E001", "url": "https://example.com/1", "source_tier": "web"},
+                {"eid": "E002", "url": "https://example.com/2", "source_tier": "web"},
+                {"eid": "E003", "url": "https://example.com/3", "source_tier": "web"},
+            ],
+            "reports": [
+                {
+                    "perspective": "Perspective A",
+                    "text": "Report body " + ("detail " * 90) + "[E001].",
+                    "is_thin": False,
+                }
+            ],
+            "deep_analysis": "analysis",
+            "draft": draft,
+        },
+        node="test",
+    ))
+    claims = _extract_claims_from_draft(draft)
+    progress = _new_progress(
+        claims=claims,
+        draft_fingerprint=_draft_fingerprint(draft),
+        batch_size=1,
+        complete=False,
+    )
+    progress = _merge_batch_verdicts(
+        progress,
+        [
+            {
+                "claim_id": "C001",
+                "section": "Draft",
+                "claim": draft,
+                "verdict": "UNSUPPORTED",
+                "evidence_ids": ["E001"],
+                "reason": "Evidence does not support the claim.",
+            }
+        ],
+        batch_index=0,
+    )
+    state.update(merge_legacy_update(
+        state,
+        {
+            "verification_state": progress,
+            "verification_report": progress["summary"],
+            "reviews": [{"text": "review one"}, {"text": "review two"}],
+        },
+        node="test",
+    ))
+    state.update(apply_workspace_patch(
+        state,
+        build_verification_batch_patch(
+            state,
+            verdicts=list(progress["verdicts"].values()),
+            batch_index=0,
+            iteration=0,
+            complete=True,
+        ),
+    ))
+    state["quality"] = compute_quality(
+        state["legacy"],
+        state["quality"],
+        issues=state["issues"],
+        sections=state["sections"],
+        evidence_links=state["evidence_links"],
+    )
+    assert state["quality"]["open_blocker_count"] == 0
+    actions = _allowed_actions(state, state["quality"])
+    assert "finalize" in actions
+    assert "draft" not in actions
+
+
+def test_stale_verification_routes_back_to_verify() -> None:
+    state = create_initial_workspace(run_id="run-stale-verification-test", topic="topic", constraints="constraints")
+    original = "Original claim [E001]."
+    revised = "Revised claim [E001]."
+    progress = _new_progress(
+        claims=_extract_claims_from_draft(original),
+        draft_fingerprint=_draft_fingerprint(original),
+        batch_size=1,
+        complete=True,
+        summary="verified original",
+    )
+    state.update(merge_legacy_update(
+        state,
+        {
+            "perspectives": [{"name": "Perspective A"}],
+            "queries": [{"perspective": "Perspective A", "text": "query"}],
+            "evidence_table": [
+                {"eid": "E001", "url": "https://example.com/1", "source_tier": "web"},
+                {"eid": "E002", "url": "https://example.com/2", "source_tier": "web"},
+                {"eid": "E003", "url": "https://example.com/3", "source_tier": "web"},
+            ],
+            "reports": [
+                {
+                    "perspective": "Perspective A",
+                    "text": "Report body " + ("detail " * 90) + "[E001].",
+                    "is_thin": False,
+                }
+            ],
+            "deep_analysis": "analysis",
+            "draft": revised,
+            "verification_state": progress,
+            "verification_report": "verified original",
+        },
+        node="test",
+    ))
+    assert state["quality"]["verification_stale"] is True
+    assert "stale_verification" in state["quality"]["blockers"]
+    actions = _allowed_actions(state, state["quality"])
+    assert actions[0] == "verify_draft"
+
+
+def test_graph_patch_helper_strips_internal_field_and_returns_deltas() -> None:
+    state = create_initial_workspace(run_id="run-graph-patch-helper-test", topic="topic", constraints="constraints")
+    legacy_update = merge_legacy_update(
+        state,
+        {"draft": "Draft body cites [E001]."},
+        node="test",
+    )
+    payload = {
+        "draft": "Draft body cites [E001].",
+        "_workspace_patches": [
+            build_review_patch(
+                {**state, **legacy_update},
+                angle="Evidence Review",
+                text="Evidence citation gap.",
+                iteration=0,
+            )
+        ],
+    }
+    patches = _extract_workspace_patches(payload)
+    assert "_workspace_patches" not in payload
+    legacy_update = merge_legacy_update({**state, **legacy_update}, payload, node="test")
+    assert "_workspace_patches" not in legacy_update["legacy"]
+    patch_update = _apply_workspace_patches({**state, **legacy_update}, patches)
+    assert len(patch_update["patch_history"]) == 1
+    assert len(patch_update["work_items"]) == 1
+    assert any(a["type"] == "review" for a in patch_update["artifacts"].values())
 
 
 def test_context_packet_includes_sections_issues_and_links() -> None:
@@ -524,6 +1074,27 @@ def test_max_iterations_do_not_stop_with_blockers() -> None:
     assert decision["action"] == "fail"
 
 
+def test_max_iterations_honor_verification_batch_budget() -> None:
+    state = create_initial_workspace(
+        run_id="run-max-iteration-verification-budget-test",
+        topic="topic",
+        constraints="constraints",
+        max_iterations=1,
+    )
+    state["run"]["iteration"] = 1
+    state["control"]["budget"]["verification_batches"] = 2
+    state["control"]["budget"]["max_verification_batches"] = 2
+    quality = {
+        "verification_progress": {"complete": False, "claims": [{"claim_id": "C001"}]},
+        "verification_complete": False,
+        "verification_stale": False,
+    }
+    decision = _forced_decision(state, quality)
+    assert decision is not None
+    assert decision["action"] == "fail"
+    assert decision["stop_reason"] == "verification_budget_exhausted"
+
+
 def test_max_iterations_allow_terminal_finalize_after_revision() -> None:
     state = create_initial_workspace(
         run_id="run-terminal-finalize-test",
@@ -622,6 +1193,18 @@ if __name__ == "__main__":
     test_workspace_merge()
     test_final_plan_projects_to_sections_and_issues()
     test_workspace_patch_updates_section_and_rejects_stale_revision()
+    test_workspace_patch_updates_artifact()
+    test_final_plan_patch_creates_sections_links_and_issues()
+    test_review_and_verification_patches_create_first_class_artifacts()
+    test_verifier_extracts_deterministic_claim_manifest()
+    test_partial_verification_state_does_not_count_as_complete()
+    test_complete_verification_state_counts_as_verified()
+    test_partial_verification_batch_does_not_advance_global_iteration()
+    test_verification_manifest_and_batch_patches_create_claim_issues()
+    test_controller_routes_completed_verification_blockers_to_review_before_draft()
+    test_reviewed_verification_blockers_can_finalize_with_caveats()
+    test_stale_verification_routes_back_to_verify()
+    test_graph_patch_helper_strips_internal_field_and_returns_deltas()
     test_context_packet_includes_sections_issues_and_links()
     test_controller_initial_action()
     test_runtime_configuration_patch()

@@ -10,13 +10,20 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from src.graph import PipelineState
 
-from src.agents.providers import get_registry
-from src.project import get_prompt, get_role_config
-from src.reasoning_chain import ReasoningChain
 from langchain_core.runnables import RunnableConfig
 
+from src.agents.providers import get_registry
 from src.context import check_budget, trim_evidence_table
-from src.utils import build_all_reports_text, build_messages, count_words, extract_evidence_ids, format_evidence_table
+from src.project import get_prompt, get_role_config
+from src.reasoning_chain import ReasoningChain
+from src.utils import (
+    build_all_reports_text,
+    build_messages,
+    count_words,
+    extract_evidence_ids,
+    format_evidence_table,
+    is_provider_fallback_error,
+)
 
 _PLAN = get_role_config("planner")
 
@@ -87,6 +94,7 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         "evidence_table": evidence_text,
         "safety_requirement": _PLAN.get("safety_requirement", ""),
         "routing_hints": _build_routing_hints(signals),
+        "revision_context": _build_revision_context(state),
     }
     if workspace:
         from src.workspace_prompts import build_workspace_prompt
@@ -94,6 +102,16 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
     else:
         prompt = get_prompt("draft").format_map(variables)
     prompt += _final_document_title_policy()
+    revision_context = variables["revision_context"]
+    if revision_context:
+        prompt += (
+            "\n\n--- VERIFICATION AND REVIEW REVISION CONTEXT ---\n"
+            f"{revision_context}\n"
+            "When revising, remove, narrow, or explicitly caveat claims that "
+            "verification marked unsupported, unverified, fabricated, or "
+            "needing external checks. Do not repeat numeric claims unless the "
+            "provided evidence directly supports them.\n"
+        )
     # Draft gate retry: append the failed draft + specific feedback so the LLM
     # revises incrementally. Without this, it would regenerate from scratch and
     # likely produce the same structural issues.
@@ -111,7 +129,7 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
     chain.add_step("draft", "query", "reports + analysis + evidence", "Synthesizing draft plan")
 
     def _is_connection_error(e: Exception) -> bool:
-        return "Connection error" in str(e) or "APIConnectionError" in type(e).__name__
+        return is_provider_fallback_error(e)
 
     async def _invoke_with_retry():
         last_err = None
@@ -148,6 +166,32 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         evidence_ids=eids,
     )
     return {"draft": text, "reasoning_chain": chain.to_list()}
+
+
+def _build_revision_context(state: "PipelineState") -> str:
+    parts: list[str] = []
+    verification = str(state.get("verification_report") or "").strip()
+    if verification:
+        parts.append("Verification report:\n" + verification[:6000])
+
+    for label, value in (
+        ("Technical critique", state.get("critique_technical", "")),
+        ("Product critique", state.get("critique_product", "")),
+    ):
+        text = str(value or "").strip()
+        if text:
+            parts.append(f"{label}:\n{text[:3000]}")
+
+    reviews = state.get("reviews", []) or []
+    for review in reviews[:4]:
+        if not isinstance(review, dict):
+            continue
+        angle = str(review.get("angle") or "Review")
+        text = str(review.get("text") or "").strip()
+        if text:
+            parts.append(f"{angle}:\n{text[:3000]}")
+
+    return "\n\n".join(parts)
 
 
 def _final_document_title_policy() -> str:

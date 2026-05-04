@@ -27,6 +27,30 @@
       "default_model": "gpt-5.4-nano",
       "context_window": 128000
     },
+    "mimo_pro": {
+      "backend": "openai",
+      "api_key_env": "MIMO_API_KEY",
+      "base_url_env": "MIMO_BASE_URL",
+      "default_model": "mimo-v2.5-pro",
+      "default_tags": ["reasoning", "structured"],
+      "context_window": 128000
+    },
+    "mimo": {
+      "backend": "openai",
+      "api_key_env": "MIMO_API_KEY",
+      "base_url_env": "MIMO_BASE_URL",
+      "default_model": "mimo-v2.5",
+      "default_tags": ["reasoning", "fast"],
+      "context_window": 128000
+    },
+    "mimo_tts": {
+      "backend": "openai",
+      "api_key_env": "MIMO_API_KEY",
+      "base_url_env": "MIMO_BASE_URL",
+      "default_model": "mimo-v2.5-tts",
+      "default_tags": ["tts"],
+      "context_window": 32000
+    },
     "claude": {
       "backend": "anthropic",
       "api_key_env": "CLAUDE_API_KEY",
@@ -100,8 +124,11 @@
       {"model": "gpt", "score": 90},
       {"model": "gpt_hk", "score": 90},
       {"model": "gpt_cc", "score": 90},
+      {"model": "mimo_pro", "score": 92},
+      {"model": "mimo", "score": 84},
       {"model": "gemini", "score": 88},
-      {"model": "grok", "score": 85}
+      {"model": "grok", "score": 85},
+      {"model": "mimo_tts", "score": 5}
     ],
     "structured_output": [
       {"model": "claude", "score": 98},
@@ -111,13 +138,19 @@
       {"model": "gpt_hk", "score": 95},
       {"model": "gpt_cc", "score": 95},
       {"model": "gemini", "score": 92},
+      {"model": "mimo_pro", "score": 90},
       {"model": "gpt_fast", "score": 90},
-      {"model": "gemini_fast", "score": 85}
+      {"model": "gemini_fast", "score": 85},
+      {"model": "mimo", "score": 82},
+      {"model": "mimo_tts", "score": 5}
     ],
     "speed": [
       {"model": "gpt_nano", "score": 100},
       {"model": "gpt_fast", "score": 95},
       {"model": "gemini_fast", "score": 92},
+      {"model": "mimo", "score": 88},
+      {"model": "mimo_pro", "score": 78},
+      {"model": "mimo_tts", "score": 35},
       {"model": "gpt", "score": 70},
       {"model": "gpt_hk", "score": 70},
       {"model": "gpt_cc", "score": 70},
@@ -132,9 +165,12 @@
       {"model": "claude_hk", "score": 95},
       {"model": "claude_cc", "score": 95},
       {"model": "claude_thinking", "score": 0},
+      {"model": "mimo_pro", "score": 85},
+      {"model": "mimo", "score": 80},
       {"model": "gpt", "score": 80},
       {"model": "gpt_hk", "score": 80},
-      {"model": "gpt_cc", "score": 80}
+      {"model": "gpt_cc", "score": 80},
+      {"model": "mimo_tts", "score": 0}
     ],
     "creativity": [
       {"model": "claude", "score": 95},
@@ -144,28 +180,45 @@
       {"model": "gpt", "score": 88},
       {"model": "gpt_hk", "score": 88},
       {"model": "gpt_cc", "score": 88},
+      {"model": "mimo_pro", "score": 86},
       {"model": "grok", "score": 85},
-      {"model": "gemini", "score": 82}
+      {"model": "gemini", "score": 82},
+      {"model": "mimo", "score": 80},
+      {"model": "mimo_tts", "score": 20}
     ],
     "cost_efficiency": [
       {"model": "gpt_nano", "score": 100},
       {"model": "gpt_fast", "score": 90},
       {"model": "gemini_fast", "score": 88},
+      {"model": "mimo", "score": 82},
+      {"model": "mimo_pro", "score": 70},
       {"model": "gpt", "score": 60},
+      {"model": "mimo_tts", "score": 55},
       {"model": "gemini", "score": 55}
     ],
     "realtime": [
       {"model": "grok", "score": 100},
       {"model": "gemini_search", "score": 95},
       {"model": "gemini", "score": 70},
-      {"model": "gpt", "score": 60}
+      {"model": "gpt", "score": 60},
+      {"model": "mimo_pro", "score": 50},
+      {"model": "mimo", "score": 45},
+      {"model": "mimo_tts", "score": 0}
     ],
     "grounding": [
       {"model": "gemini_search", "score": 100},
       {"model": "grok", "score": 85},
       {"model": "gemini", "score": 75},
       {"model": "gemini_hk", "score": 75},
-      {"model": "gemini_cc", "score": 75}
+      {"model": "gemini_cc", "score": 75},
+      {"model": "mimo_pro", "score": 65},
+      {"model": "mimo", "score": 60},
+      {"model": "mimo_tts", "score": 0}
+    ],
+    "tts": [
+      {"model": "mimo_tts", "score": 95},
+      {"model": "mimo_pro", "score": 20},
+      {"model": "mimo", "score": 10}
     ]
   },
   
@@ -215,6 +268,12 @@
       "speed": 0.6,
       "structured_output": 0.3,
       "cost_efficiency": 0.1
+    },
+    "configure": {
+      "reasoning": 0.55,
+      "structured_output": 0.25,
+      "long_context": 0.15,
+      "cost_efficiency": 0.05
     }
   }
 }

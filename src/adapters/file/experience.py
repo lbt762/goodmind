@@ -164,10 +164,7 @@ class FileExperience:
                 )
 
         if not target["success"]:
-            suggestions.append(
-                f"Run failed: {target.get('error', 'unknown')}. "
-                "Check provider reliability and API limits."
-            )
+            suggestions.append(self._failure_suggestion(target))
 
         for rq in report_quality:
             if rq.get("is_thin") and rq.get("word_count", 0) < MIN_REPORT_WORD_COUNT:
@@ -183,3 +180,43 @@ class FileExperience:
             p for p in self.data.get("provider_failures", {})
             if self.get_provider_reliability(p) < threshold
         ]
+
+    def _failure_suggestion(self, target: dict[str, Any]) -> str:
+        error = str(target.get("error") or "unknown")
+        if _looks_like_provider_error(error) or self._has_recent_provider_failures():
+            return (
+                f"Run failed: {error}. "
+                "Check provider reliability and API limits."
+            )
+        if error == "no final_plan":
+            return (
+                "Run failed: no final_plan. Check workspace convergence logs, "
+                "open quality blockers, and controller routing before changing "
+                "provider/API settings."
+            )
+        return f"Run failed: {error}."
+
+    def _has_recent_provider_failures(self) -> bool:
+        cutoff = time.time() - 86400
+        return any(
+            failure.get("timestamp", 0) > cutoff
+            for history in self.data.get("provider_failures", {}).values()
+            for failure in history
+        )
+
+
+def _looks_like_provider_error(error: str) -> bool:
+    lowered = error.lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "api",
+            "quota",
+            "rate limit",
+            "429",
+            "timeout",
+            "connection error",
+            "overloaded",
+            "provider",
+        )
+    )

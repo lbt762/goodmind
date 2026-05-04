@@ -16,6 +16,7 @@ build/
 runs/
 final_plan.md
 resume.log
+research/
 
 # RAG data
 data/

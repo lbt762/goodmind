@@ -857,6 +857,7 @@ async def finalize_node(
 ) -> dict[str, Any]:
     logger: RunLogger = config["configurable"]["logger"]
     draft = state.get("draft", "")
+    workspace = None
 
     try:
         workspace = config["configurable"].get("workspace")
@@ -877,7 +878,7 @@ async def finalize_node(
                 )
                 logger.log_event("finalizer", "ok", method="programmatic",
                                  section_count=len(sections))
-                return {"final_plan": plan.model_dump()}
+                return _final_plan_result(plan.model_dump(), workspace)
             except Exception as exc:
                 logger.log_event("finalizer", "programmatic_failed",
                                  error=f"{type(exc).__name__}: {exc}")
@@ -893,7 +894,25 @@ async def finalize_node(
         return await _finalize_llm_full(state, llm, logger, workspace)
     except Exception:
         logger.log_event("finalizer", "all_methods_failed", msg="using minimal fallback")
-        return _finalize_minimal_fallback(state)
+        fallback = _finalize_minimal_fallback(state)
+        plan = fallback.get("final_plan")
+        if isinstance(plan, dict):
+            return _final_plan_result(plan, workspace)
+        return fallback
+
+
+def _final_plan_result(
+    plan: dict[str, Any],
+    workspace: Any | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"final_plan": plan}
+    if workspace:
+        from src.workspace_patches import build_final_plan_patch
+        iteration = int(workspace.get("run", {}).get("iteration", 0))
+        result["_workspace_patches"] = [
+            build_final_plan_patch(workspace, plan=plan, iteration=iteration)
+        ]
+    return result
 
 
 async def _finalize_programmatic(
@@ -1019,7 +1038,7 @@ async def _finalize_llm_full(
         plan = await _invoke_and_parse(llm, messages, logger, 1)
         plan = _post_process(plan, state, logger, draft_manifest)
         logger.log_event("finalizer", "ok", method="llm_full", attempt=1)
-        return {"final_plan": plan.model_dump()}
+        return _final_plan_result(plan.model_dump(), workspace)
     except Exception as exc:
         first_err_str = str(exc)
         logger.log_event("finalizer", "retry", attempt=1, error=first_err_str)
@@ -1039,7 +1058,7 @@ async def _finalize_llm_full(
     plan = await _invoke_and_parse(llm, repair_messages, logger, 2)
     plan = _post_process(plan, state, logger, draft_manifest)
     logger.log_event("finalizer", "ok", method="llm_full", attempt=2)
-    return {"final_plan": plan.model_dump()}
+    return _final_plan_result(plan.model_dump(), workspace)
 
 
 # ---------------------------------------------------------------------------

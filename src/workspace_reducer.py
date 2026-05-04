@@ -158,6 +158,19 @@ def _apply_op(
             artifacts[aid]["revision"] = int(artifacts[aid].get("revision", 0)) + 1
         return True
 
+    if name == "update_artifact" and isinstance(value, dict):
+        aid = str(op.get("target_id") or "")
+        if aid not in artifacts:
+            return False
+        for key in (
+            "title", "content", "summary", "status", "metadata",
+            "evidence_ids", "section_ids", "provenance",
+        ):
+            if key in value:
+                artifacts[aid][key] = value[key]
+        artifacts[aid]["revision"] = int(artifacts[aid].get("revision", 0)) + 1
+        return True
+
     if name == "update_section_content":
         sid = str(op.get("target_id") or "")
         if sid not in sections:

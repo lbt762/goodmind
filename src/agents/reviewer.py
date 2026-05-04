@@ -14,6 +14,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 from src.agents.providers import get_registry
 from src.project import get_prompt
 from src.utils import (
+    ainvoke_with_stage_fallbacks,
     build_messages,
     extract_evidence_ids,
     extract_text_from_response,
@@ -79,22 +80,32 @@ async def run_review_node(
         reraise=True,
     )
     async def _invoke_with_retry():
-        try:
-            return await llm.ainvoke(messages)
-        except Exception as e:
-            if "Connection error" not in str(e) and "APIConnectionError" not in type(e).__name__:
-                raise
-            for fb_name, fb_llm in registry.get_fallback_chain("reviews", exclude=provider_name):
-                try:
-                    return await fb_llm.ainvoke(messages)
-                except Exception:
-                    continue
-            raise
+        return await ainvoke_with_stage_fallbacks(
+            primary=lambda: llm.ainvoke(messages),
+            fallback_factory=lambda fb_llm: fb_llm.ainvoke(messages),
+            registry=registry,
+            stage="review",
+            provider=provider_name,
+            attempts=1,
+        )
 
     resp = await _invoke_with_retry()
     text = extract_text_from_response(resp.content)
+    workspace_patches = []
+    if workspace:
+        from src.workspace_patches import build_review_patch
+        iteration = int(workspace.get("run", {}).get("iteration", 0))
+        workspace_patches.append(build_review_patch(
+            workspace,
+            angle=angle["name"],
+            text=text,
+            iteration=iteration,
+        ))
 
     # Return only the review via reducer. Legacy critique_technical/product
     # fields are populated by _populate_legacy_critiques() in graph.py
     # after all reviews complete, before finalize runs.
-    return {"reviews": [{"angle": angle["name"], "text": text}]}
+    return {
+        "reviews": [{"angle": angle["name"], "text": text}],
+        "_workspace_patches": workspace_patches,
+    }
