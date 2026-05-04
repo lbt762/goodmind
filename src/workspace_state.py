@@ -12,6 +12,9 @@ from operator import add
 from typing import Annotated, Any, Literal, TypedDict
 
 
+_MIN_PROJECT_MAX_ITERATIONS = 9
+
+
 ControllerAction = Literal[
     "plan_research",
     "revise_configuration",
@@ -235,6 +238,11 @@ def create_initial_workspace(
     }
     prompt_overrides = project_config.get("prompt_overrides") or {}
     model_policy = project_config.get("model_policy") or {}
+    max_iteration_budget = _resolve_max_iterations(
+        explicit_default=max_iterations,
+        convergence_policy=convergence_policy,
+        project_config=project_config,
+    )
     active_config = {
         "topic": topic,
         "constraints": constraints,
@@ -331,7 +339,7 @@ def create_initial_workspace(
             "next_action": "plan_research",
             "last_action": "",
             "decision_history": [],
-            "max_iterations": int(convergence_policy.get("max_iterations", max_iterations)),
+            "max_iterations": max_iteration_budget,
             "coverage_threshold": float(success_criteria.get("coverage_threshold", coverage_threshold)),
             "stop_reason": "",
             "budget": {
@@ -356,6 +364,18 @@ def create_initial_workspace(
         "patch_history": [],
         "legacy": legacy,
     }
+
+
+def _resolve_max_iterations(
+    *,
+    explicit_default: int,
+    convergence_policy: dict[str, Any],
+    project_config: dict[str, Any],
+) -> int:
+    configured = int(convergence_policy.get("max_iterations", explicit_default))
+    if "max_iterations" in (project_config.get("convergence_policy") or {}):
+        return max(configured, _MIN_PROJECT_MAX_ITERATIONS)
+    return configured
 
 
 def extract_evidence_ids(text: str) -> list[str]:

@@ -799,6 +799,16 @@ def test_runtime_configuration_patch() -> None:
     assert len(state["configuration"]["patch_history"]) == 1
 
 
+def test_project_max_iterations_has_minimum_run_budget() -> None:
+    state = create_initial_workspace(
+        run_id="run-min-budget-test",
+        topic="topic",
+        constraints="constraints",
+        project_config={"convergence_policy": {"max_iterations": 3}},
+    )
+    assert state["control"]["max_iterations"] == 9
+
+
 def test_planning_policy_is_runtime_configurable() -> None:
     state = create_initial_workspace(
         run_id="run-planning-policy-test",
@@ -1208,6 +1218,7 @@ if __name__ == "__main__":
     test_context_packet_includes_sections_issues_and_links()
     test_controller_initial_action()
     test_runtime_configuration_patch()
+    test_project_max_iterations_has_minimum_run_budget()
     test_planning_policy_is_runtime_configurable()
     test_planning_policy_adapts_to_complex_topics()
     test_controller_allows_configuration_revision_for_low_evidence()
