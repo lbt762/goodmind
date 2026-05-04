@@ -15,6 +15,65 @@ _PROMPTS_PATH = _PROJECT_ROOT / "prompts.yaml"
 _cache: dict[str, Any] | None = None
 _lock = threading.Lock()
 
+_DEFAULT_ROLE_CONFIGS: dict[str, dict[str, Any]] = {
+    "deep_analyst": {
+        "system": (
+            "You are a senior research analyst. Cross-reference evidence and "
+            "reports, identify contradictions, gaps, dependencies, and "
+            "decision-critical synthesis. Cite evidence IDs when available."
+        ),
+        "analysis_aspects": [
+            "Evidence-supported convergences across reports",
+            "Contradictions, unsupported claims, and weak assumptions",
+            "Cross-perspective dependencies and trade-offs",
+            "Decision implications and remaining risks",
+        ],
+    },
+    "planner": {
+        "system": (
+            "You are an expert research planner. Convert evidence, reports, "
+            "and critiques into a detailed, well-grounded draft with inline "
+            "[E###] citations for factual claims."
+        ),
+    },
+    "verifier": {
+        "system": (
+            "You are a strict claim verifier. Check draft claims against the "
+            "provided evidence and mark unsupported factual claims clearly."
+        ),
+    },
+    "finalizer": {
+        "system": (
+            "You are a final report compiler. Convert the draft into the "
+            "requested structured JSON without compressing analysis, and "
+            "preserve body-native [E###] citations."
+        ),
+        "content_scope": (
+            "Preserve the draft's full analytical scope and caveat unresolved "
+            "verification issues instead of inventing support."
+        ),
+    },
+    "markdown_writer": {
+        "system": (
+            "You are a professional technical editor. Render structured "
+            "research output as clear, polished Markdown while preserving "
+            "citations and factual caveats."
+        ),
+    },
+    "technical_reviewer": {
+        "system": (
+            "You are a technical reviewer. Identify correctness, feasibility, "
+            "architecture, and evidence-grounding issues."
+        ),
+    },
+    "product_reviewer": {
+        "system": (
+            "You are a product reviewer. Identify user value, prioritization, "
+            "adoption, risk, and operational gaps."
+        ),
+    },
+}
+
 
 def _resolve_config_path() -> Path:
     """Resolve project.yaml path: workspace project or root-level."""
@@ -65,8 +124,19 @@ def load_project_config() -> dict[str, Any]:
 
 
 def get_role_config(role: str) -> dict[str, Any]:
-    """Shortcut: load_project_config()["roles"][role]."""
-    return load_project_config()["roles"][role]
+    """Return role config, falling back to built-in defaults for sparse projects."""
+    roles = load_project_config().get("roles") or {}
+    configured = roles.get(role) or {}
+    defaults = _DEFAULT_ROLE_CONFIGS.get(role) or {
+        "system": (
+            "You are a rigorous research agent. Follow the stage prompt, use "
+            "the provided evidence, and avoid unsupported factual claims."
+        ),
+    }
+    merged = {**defaults, **configured}
+    if not merged.get("system"):
+        merged["system"] = defaults["system"]
+    return merged
 
 
 def get_prompt(name: str) -> str:
