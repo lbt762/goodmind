@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import traceback
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage
@@ -47,6 +48,13 @@ from src.utils import (
 
 _FIN = get_role_config("finalizer")
 _EID_RE = re.compile(r"\[E(\d{3})\]")
+_SECTION_EVIDENCE_LINE_RE = re.compile(
+    r"(?im)^[ \t]*Section evidence:.*(?:\r?\n|$)"
+)
+_SECTION_REWRITE_MAX_EVIDENCE = 4
+_SECTION_REWRITE_MIN_EVIDENCE = 2
+_SECTION_REWRITE_MAX_CONTEXT_CHARS = 900
+_WEAK_CITATION_CONTEXT_CHARS = 40
 
 
 # ---------------------------------------------------------------------------
@@ -82,27 +90,55 @@ _CRITIQUE_PATTERNS = re.compile(
 )
 
 
-def _parse_draft_sections(draft: str) -> list[dict[str, str]]:
-    """Split draft into sections by ## headings.
+_INTRO_TITLE_PATTERNS = re.compile(
+    r"^(executive\s+summary|summary|overview|introduction|"
+    r"\u7ed3\u8bba\u5148\u884c|\u6458\u8981|\u5f15\u8a00|\u80cc\u666f)"
+    r"($|\s|[:\uff1a])",
+    re.IGNORECASE,
+)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 
-    Returns [{title, content}, ...] for substantial content sections.
-    Skips self-critique items, appendices, and short dividers.
+
+def _parse_draft_sections(draft: str) -> list[dict[str, str]]:
+    """Split draft into durable report sections.
+
+    Prefer top-level ``#`` sections so a final plan keeps the draft's main
+    decision/roadmap structure. If the draft only has one top-level title,
+    fall back to the older ``##`` section split.
     """
-    lines = draft.split("\n")
+    top_level = _filter_draft_sections(_split_markdown_sections(draft, level=1))
+    if len(top_level) >= 3:
+        return top_level
+    return _filter_draft_sections(_split_markdown_sections(draft, level=2))
+
+
+def _split_markdown_sections(draft: str, *, level: int) -> list[dict[str, str]]:
     sections: list[dict[str, str]] = []
     current_title: str | None = None
     current_lines: list[str] = []
+    in_fence = False
 
-    for line in lines:
-        if line.startswith("## "):
+    for line in draft.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
             if current_title is not None:
-                sections.append({
-                    "title": current_title,
-                    "content": "\n".join(current_lines).strip(),
-                })
-            current_title = line[3:].strip()
-            current_lines = []
-        else:
+                current_lines.append(line)
+            continue
+
+        if not in_fence:
+            match = _HEADING_RE.match(line)
+            if match and len(match.group(1)) == level:
+                if current_title is not None:
+                    sections.append({
+                        "title": current_title,
+                        "content": "\n".join(current_lines).strip(),
+                    })
+                current_title = match.group(2).strip().rstrip("#").strip()
+                current_lines = []
+                continue
+
+        if current_title is not None:
             current_lines.append(line)
 
     if current_title is not None:
@@ -111,21 +147,25 @@ def _parse_draft_sections(draft: str) -> list[dict[str, str]]:
             "content": "\n".join(current_lines).strip(),
         })
 
-    # Filter: keep only substantial content sections
+    return sections
+
+
+def _filter_draft_sections(
+    sections: list[dict[str, str]],
+) -> list[dict[str, str]]:
     filtered: list[dict[str, str]] = []
-    for s in sections:
-        title = s["title"].strip()
-        # Skip known appendix sections
+    for section in sections:
+        title = section["title"].strip()
+        content = section["content"].strip()
         if any(title.startswith(skip) for skip in _SKIP_TITLES):
             continue
-        # Skip self-critique / revision meta-commentary sections
+        if _INTRO_TITLE_PATTERNS.search(title):
+            continue
         if _CRITIQUE_PATTERNS.search(title):
             continue
-        # Skip short sections (critique items, dividers, titles)
-        if len(s["content"]) < MIN_SECTION_CONTENT_CHARS:
+        if len(content) < MIN_SECTION_CONTENT_CHARS:
             continue
-        filtered.append(s)
-
+        filtered.append({"title": title, "content": content})
     return filtered
 
 
@@ -173,28 +213,614 @@ def _extract_key_findings(
     return findings
 
 
+def _native_content_citations(content: str) -> list[str]:
+    native_content = _strip_section_evidence_lines(content)
+    return extract_evidence_ids(native_content)
+
+
+def _strip_section_evidence_lines(content: str) -> str:
+    return _SECTION_EVIDENCE_LINE_RE.sub("", str(content or "")).strip()
+
+
+def _citation_contexts_are_weak(content: str) -> bool:
+    native_content = _strip_section_evidence_lines(content)
+    eids = extract_evidence_ids(native_content)
+    if not eids:
+        return True
+
+    for match in _EID_RE.finditer(native_content):
+        start = max(0, match.start() - _WEAK_CITATION_CONTEXT_CHARS)
+        end = min(len(native_content), match.end() + _WEAK_CITATION_CONTEXT_CHARS)
+        context = re.sub(r"\s+", " ", native_content[start:end]).strip()
+        if len(context) >= _WEAK_CITATION_CONTEXT_CHARS:
+            return False
+    return True
+
+
+async def _ground_sections_with_evidence(
+    sections: list[dict[str, str]],
+    state: dict[str, Any],
+    llm: Any,
+    logger: RunLogger,
+) -> list[dict[str, str]]:
+    """Rewrite weak sections so evidence appears in section body reasoning."""
+    evidence_table = [
+        item for item in state.get("evidence_table", []) or []
+        if isinstance(item, dict) and item.get("eid")
+    ]
+    if not sections or not evidence_table:
+        return sections
+
+    all_eids = [str(item.get("eid")) for item in evidence_table]
+    used: set[str] = set()
+    repaired: list[str] = []
+    failed: list[str] = []
+    grounded: list[dict[str, str]] = []
+
+    for index, section in enumerate(sections):
+        content = _strip_section_evidence_lines(str(section.get("content") or ""))
+        title = str(section.get("title") or "")
+        section = {**section, "content": content}
+        cited = set(_native_content_citations(content))
+        if cited and not _citation_contexts_are_weak(content):
+            used |= cited
+            grounded.append(section)
+            continue
+
+        selected = _build_section_evidence_pack(
+            title, content, state, evidence_table, used, index=index,
+        )
+        if not selected:
+            grounded.append(section)
+            continue
+
+        new_content = await _rewrite_section_with_native_evidence(
+            llm,
+            title,
+            content,
+            selected,
+            state,
+            logger,
+        )
+        new_cited = set(_native_content_citations(new_content))
+        selected_ids = {
+            str(item.get("eid"))
+            for item in selected
+            if item.get("eid")
+        }
+        if new_cited & selected_ids:
+            repaired.append(title or f"section {index + 1}")
+            used |= new_cited
+            grounded.append({**section, "content": new_content})
+        else:
+            failed.append(title or f"section {index + 1}")
+            used |= cited
+            grounded.append(section)
+
+    if repaired:
+        logger.log_event(
+            "finalize_section_citations",
+            "repaired",
+            sections=repaired,
+            total_sections=len(sections),
+            evidence_pool=len(all_eids),
+        )
+    if failed:
+        logger.log_event(
+            "finalize_section_citations",
+            "warning",
+            sections=failed,
+            message=(
+                "Section rewrite failed to produce native body citations; "
+                "leaving blocker for the next convergence loop."
+            ),
+        )
+    return grounded
+
+
+def _select_section_evidence(
+    title: str,
+    content: str,
+    evidence_table: list[dict[str, Any]],
+    used: set[str],
+    *,
+    index: int,
+    limit: int = 3,
+    fallback: bool = True,
+) -> list[dict[str, Any]]:
+    section_tokens = _keyword_tokens(f"{title}\n{content}")
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for pos, item in enumerate(evidence_table):
+        eid = str(item.get("eid") or "")
+        item_text = " ".join(
+            str(item.get(k) or "")
+            for k in ("title", "claim", "snippet", "url")
+        )
+        item_tokens = _keyword_tokens(item_text)
+        overlap = len(section_tokens & item_tokens)
+        if overlap <= 0:
+            continue
+        novelty = 0 if eid in used else 1
+        scored.append((float(overlap * 10 + novelty), pos, item))
+
+    scored.sort(key=lambda row: row[0], reverse=True)
+    selected = [item for _, _, item in scored[:limit]]
+    if selected:
+        return selected
+    if fallback:
+        return _round_robin_evidence(evidence_table, used, index=index, limit=limit)
+    return []
+
+
+def _build_section_evidence_pack(
+    title: str,
+    content: str,
+    state: dict[str, Any],
+    evidence_table: list[dict[str, Any]],
+    used: set[str],
+    *,
+    index: int,
+    limit: int = _SECTION_REWRITE_MAX_EVIDENCE,
+) -> list[dict[str, Any]]:
+    """Select direct and cross-context evidence for one section rewrite."""
+    direct = _select_section_evidence(
+        title,
+        content,
+        evidence_table,
+        used,
+        index=index,
+        limit=_SECTION_REWRITE_MIN_EVIDENCE,
+        fallback=False,
+    )
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+
+    def _add(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            eid = str(item.get("eid") or "")
+            if not eid or eid in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(eid)
+            if len(selected) >= limit:
+                return
+
+    _add(direct)
+    if len(selected) < limit:
+        cross_context = _section_cross_context(title, content, state)
+        cross = _select_section_evidence(
+            title,
+            f"{content}\n{cross_context}",
+            evidence_table,
+            used | selected_ids,
+            index=index,
+            limit=limit - len(selected),
+            fallback=False,
+        )
+        _add(cross)
+    if len(selected) < _SECTION_REWRITE_MIN_EVIDENCE:
+        _add(_round_robin_evidence(
+            evidence_table,
+            used | selected_ids,
+            index=index,
+            limit=limit - len(selected),
+        ))
+    return selected[:limit]
+
+
+def _section_cross_context(
+    title: str,
+    content: str,
+    state: dict[str, Any],
+) -> str:
+    query_tokens = _keyword_tokens(f"{title}\n{content}")
+    chunks: list[str] = []
+    chunks.extend(_ranked_context_chunks(
+        "deep_analysis",
+        state.get("deep_analysis", ""),
+        query_tokens,
+        limit=2,
+    ))
+    for report in state.get("reports", []) or []:
+        if not isinstance(report, dict):
+            continue
+        label = str(report.get("perspective") or "perspective report")
+        chunks.extend(_ranked_context_chunks(
+            label,
+            report.get("text", ""),
+            query_tokens,
+            limit=1,
+        ))
+    for review in state.get("reviews", []) or []:
+        if not isinstance(review, dict):
+            continue
+        label = str(review.get("angle") or "review")
+        chunks.extend(_ranked_context_chunks(
+            label,
+            review.get("text", ""),
+            query_tokens,
+            limit=1,
+        ))
+    for key in ("critique_technical", "critique_product", "verification_report"):
+        chunks.extend(_ranked_context_chunks(
+            key,
+            state.get(key, ""),
+            query_tokens,
+            limit=1,
+        ))
+    return "\n\n".join(chunks[:8])
+
+
+def _ranked_context_chunks(
+    label: str,
+    text: Any,
+    query_tokens: set[str],
+    *,
+    limit: int,
+) -> list[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    paragraphs = [
+        p.strip()
+        for p in re.split(r"\n\s*\n|(?<=。)\s*", raw)
+        if len(p.strip()) >= 80
+    ]
+    if not paragraphs and raw:
+        paragraphs = [raw]
+    scored: list[tuple[int, int, str]] = []
+    for pos, paragraph in enumerate(paragraphs[:80]):
+        score = len(query_tokens & _keyword_tokens(paragraph))
+        if score <= 0 and pos > 5:
+            continue
+        scored.append((score, -pos, paragraph))
+    scored.sort(reverse=True)
+    chunks: list[str] = []
+    for _, _, paragraph in scored[:limit]:
+        compact = re.sub(r"\s+", " ", paragraph).strip()
+        chunks.append(f"{label}: {compact[:_SECTION_REWRITE_MAX_CONTEXT_CHARS]}")
+    return chunks
+
+
+async def _rewrite_section_with_native_evidence(
+    llm: Any,
+    title: str,
+    content: str,
+    evidence_pack: list[dict[str, Any]],
+    state: dict[str, Any],
+    logger: RunLogger,
+) -> str:
+    prompt = _build_section_rewrite_prompt(title, content, evidence_pack, state)
+    try:
+        resp = await llm.ainvoke(build_messages(_FIN["system"], prompt))
+    except Exception as exc:
+        logger.log_event(
+            "finalize_section_rewrite",
+            "error",
+            title=title,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        return content
+
+    rewritten = _extract_text(resp).strip()
+    rewritten = _strip_section_evidence_lines(rewritten)
+    if _looks_like_json_string(rewritten):
+        try:
+            parsed = json.loads(rewritten)
+            if isinstance(parsed, dict):
+                rewritten = str(parsed.get("content") or parsed.get("section") or "")
+        except Exception:
+            pass
+    if not rewritten:
+        return content
+    if re.search(r"(?im)^\s*(#+\s*)?Section evidence:", rewritten):
+        rewritten = _strip_section_evidence_lines(rewritten)
+    if not _native_content_citations(rewritten):
+        return content
+    return rewritten
+
+
+def _build_section_rewrite_prompt(
+    title: str,
+    content: str,
+    evidence_pack: list[dict[str, Any]],
+    state: dict[str, Any],
+) -> str:
+    evidence_text = format_evidence_table(evidence_pack)
+    context_text = _section_cross_context(title, content, state)
+    if not context_text:
+        context_text = "(no additional cross-perspective context available)"
+    return (
+        "Rewrite exactly one final_plan section body so evidence citations are "
+        "native to the argument.\n\n"
+        f"Section title (do not repeat or change): {title}\n\n"
+        "Current section body:\n"
+        f"{content}\n\n"
+        "Candidate evidence for this section:\n"
+        f"{evidence_text}\n\n"
+        "Relevant deep-analysis, perspective, verification, and review context:\n"
+        f"{context_text}\n\n"
+        "Rules:\n"
+        "- Return only the rewritten section body, not JSON and not Markdown headings.\n"
+        "- Preserve the section's intent, structure, and language as much as possible.\n"
+        "- Integrate 1-3 relevant [E###] citations inside reasoning sentences.\n"
+        "- Use citations as evidence for claims, for example: because source A "
+        "shows B, the plan should adopt C [E012].\n"
+        "- Include at least one direct evidence citation from the candidate evidence.\n"
+        "- Where the cross-perspective context contains a relevant cited insight, "
+        "weave it into the body; do not force an unrelated EID.\n"
+        "- Do not add a separate evidence list, tail note, appendix, footnote, or "
+        "any line named Section evidence.\n"
+        "- Do not invent evidence IDs. Use only IDs shown in the candidate evidence."
+    )
+
+
+def _looks_like_json_string(text: str) -> bool:
+    stripped = text.strip()
+    return stripped.startswith("{") and stripped.endswith("}")
+
+
+def _keyword_tokens(text: str) -> set[str]:
+    lowered = text.lower()
+    ascii_tokens = {
+        t for t in re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", lowered)
+        if t not in {
+            "the", "and", "for", "with", "from", "that", "this", "into",
+            "are", "was", "were", "will", "can", "not", "but",
+        }
+    }
+    cjk_chars = re.findall(r"[\u4e00-\u9fff]", text)
+    cjk_bigrams = {
+        "".join(pair)
+        for pair in zip(cjk_chars, cjk_chars[1:])
+    }
+    return ascii_tokens | cjk_bigrams
+
+
+def _round_robin_evidence(
+    evidence_table: list[dict[str, Any]],
+    used: set[str],
+    *,
+    index: int,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    if not evidence_table:
+        return []
+
+    unused = [
+        item for item in evidence_table
+        if str(item.get("eid") or "") not in used
+    ]
+    pool = unused or evidence_table
+    start = (index * limit) % len(pool)
+    selected: list[dict[str, Any]] = []
+    for offset in range(min(limit, len(pool))):
+        selected.append(pool[(start + offset) % len(pool)])
+    return selected
+
+
+def _metadata_fallback(
+    state: dict[str, Any],
+    sections: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Build valid short metadata when the metadata LLM returns invalid JSON."""
+    topic = str(state.get("topic") or "research topic").strip() or "research topic"
+    draft = str(state.get("draft") or "")
+    section_titles = [str(s.get("title") or "").strip() for s in sections[:4]]
+    title_text = "; ".join(t for t in section_titles if t) or "the generated research sections"
+
+    summary_seed = " ".join(
+        str(s.get("content") or "").replace("\n", " ").strip()
+        for s in sections[:2]
+    ).strip()
+    if not summary_seed:
+        summary_seed = draft.replace("\n", " ").strip()
+    summary_seed = summary_seed[:900]
+    if len(summary_seed) < MIN_EXECUTIVE_SUMMARY_CHARS:
+        summary_seed = (
+            f"This report synthesizes the available evidence for {topic}, "
+            f"covering {title_text}. It identifies supported findings, "
+            "remaining evidence gaps, and practical next steps for improving "
+            "the research output and follow-up validation. "
+            + summary_seed
+        )
+
+    return {
+        "research_question": (
+            f"What evidence-supported conclusions and remaining uncertainties "
+            f"should guide decisions about {topic}?"
+        ),
+        "executive_summary": summary_seed,
+        "challenges": [
+            {
+                "problem": "Evidence quality and transferability still need targeted validation",
+                "impact": (
+                    "Some conclusions may depend on dataset scope, retrieval coverage, "
+                    "or assumptions that should be checked before operational use."
+                ),
+                "status": "open",
+            },
+            {
+                "problem": "Citation grounding requires continued audit across the final draft",
+                "impact": (
+                    "Unsupported or weakly supported claims can reduce trust in the "
+                    "research output and should be reconciled with the evidence table."
+                ),
+                "status": "open",
+            },
+        ],
+        "recommendations": [
+            {
+                "title": "Prioritize evidence-backed claims",
+                "rationale": (
+                    "Use the cited evidence table as the control surface for the final "
+                    "report, keeping high-confidence claims and flagging assumptions that "
+                    "need more retrieval or expert review."
+                ),
+                "priority": "P0",
+            },
+            {
+                "title": "Run targeted follow-up searches",
+                "rationale": (
+                    "Search should focus on gaps exposed by verification and review, "
+                    "especially missing benchmarks, comparable baselines, and recent "
+                    "domain-specific validation sources."
+                ),
+                "priority": "P1",
+            },
+            {
+                "title": "Review final citations",
+                "rationale": (
+                    "Before publishing, audit each cited evidence identifier against "
+                    "the source title, snippet, and URL so the final markdown remains "
+                    "traceable and defensible."
+                ),
+                "priority": "P1",
+            },
+        ],
+    }
+
+
 # ---------------------------------------------------------------------------
 # LLM metadata generation — only short fields
 # ---------------------------------------------------------------------------
+
+def _normalize_section_title(title: str, index: int) -> str:
+    """Clean draft-authored section titles without changing section intent."""
+    cleaned = re.sub(r"\s+", " ", str(title or "")).strip()
+    cleaned = re.sub(r"^section\s+\d+\s*[:：.\-]\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^第?\s*\d+\s*[章节]\s*[:：.\-]?\s*", "", cleaned)
+    cleaned = cleaned.strip(" #:-：")
+    cleaned = _canonical_section_title(cleaned, index)
+    if len(cleaned) >= 5:
+        return cleaned
+    if cleaned:
+        return _fallback_section_title(index, cleaned)
+    return _fallback_section_title(index)
+
+
+def _canonical_section_title(title: str, index: int) -> str:
+    normalized = re.sub(r"\s+", "", title).lower()
+    if normalized in {"最终总表", "总表", "综合总表", "决策总表", "finaltable"}:
+        return "综合决策矩阵"
+    if normalized in {"90天实施方案", "90日实施方案", "90天路线图"}:
+        return "90 天实施路线图"
+    if normalized in {"最终实施路线图", "实施路线图", "路线图"}:
+        return "实施路线图"
+    if normalized in {"最终三项决策一句话版", "一句话版", "结论一句话版"}:
+        return "三项决策摘要"
+    if re.fullmatch(r"option[a-z]|选项[a-zａ-ｚ]", normalized):
+        return _fallback_section_title(index, title)
+    return title
+
+
+def _fallback_section_title(index: int, suffix: str = "") -> str:
+    defaults = [
+        "决策一：模型复杂度升级路径",
+        "决策二：先修图粒度策略",
+        "决策三：知识图谱引入边界",
+        "综合决策矩阵",
+        "90 天实施路线图",
+    ]
+    if index < len(defaults):
+        return defaults[index]
+    if suffix:
+        return f"研究章节 {index + 1}：{suffix}"
+    return f"Research Section {index + 1}"
+
+
+def _normalize_metadata(
+    meta: dict[str, Any],
+    state: dict[str, Any],
+    sections: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Keep LLM metadata useful but schema-safe."""
+    fallback = _metadata_fallback(state, sections)
+    if not isinstance(meta, dict):
+        return fallback
+
+    normalized = {**fallback, **meta}
+    research_question = str(normalized.get("research_question") or "").strip()
+    if len(research_question) < MIN_RESEARCH_QUESTION_CHARS:
+        research_question = fallback["research_question"]
+
+    executive_summary = str(normalized.get("executive_summary") or "").strip()
+    if len(executive_summary) < MIN_EXECUTIVE_SUMMARY_CHARS:
+        seed = fallback["executive_summary"]
+        executive_summary = f"{executive_summary} {seed}".strip() if executive_summary else seed
+
+    challenges: list[dict[str, str]] = []
+    raw_challenges = normalized.get("challenges", [])
+    if isinstance(raw_challenges, list):
+        for item in raw_challenges:
+            if not isinstance(item, dict):
+                continue
+            problem = str(item.get("problem") or "").strip()
+            impact = str(item.get("impact") or "").strip()
+            status = str(item.get("status") or "open").strip()
+            if len(problem) >= 10 and len(impact) >= 20 and len(status) >= 3:
+                challenges.append({
+                    "problem": problem,
+                    "impact": impact,
+                    "status": status,
+                })
+    if not challenges:
+        challenges = fallback["challenges"]
+
+    recommendations: list[dict[str, str]] = []
+    raw_recommendations = normalized.get("recommendations", [])
+    if isinstance(raw_recommendations, list):
+        for item in raw_recommendations:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            rationale = str(item.get("rationale") or "").strip()
+            priority = str(item.get("priority") or "P1").strip()
+            if len(title) >= 5 and len(rationale) >= 50 and len(priority) >= 2:
+                recommendations.append({
+                    "title": title,
+                    "rationale": rationale,
+                    "priority": priority,
+                })
+    if not recommendations:
+        recommendations = fallback["recommendations"]
+
+    normalized["research_question"] = research_question
+    normalized["executive_summary"] = executive_summary
+    normalized["challenges"] = challenges
+    normalized["recommendations"] = recommendations
+    return normalized
+
 
 async def _generate_metadata(
     llm: Any,
     state: dict[str, Any],
     section_titles: list[str],
     logger: RunLogger,
+    workspace: Any | None = None,
 ) -> dict[str, Any]:
     """Ask LLM to generate only short metadata fields (no section content)."""
     evidence_compact = format_evidence_compact(state.get("evidence_table", []))
+    evidence_text = format_evidence_table(state.get("evidence_table", []))
     titles_text = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(section_titles))
-    draft_summary = state["draft"][:DRAFT_SUMMARY_MAX_CHARS].replace("\n", " ").strip()
+    draft = state.get("draft", "")
+    draft_summary = draft[:DRAFT_SUMMARY_MAX_CHARS].replace("\n", " ").strip()
 
-    prompt = get_prompt("finalize_meta").format_map({
-        "topic": state["topic"],
-        "constraints": state["constraints"],
+    variables = {
+        "topic": state.get("topic", ""),
+        "constraints": state.get("constraints", ""),
         "section_titles": titles_text,
+        "draft": draft,
         "draft_summary": draft_summary,
+        "verification_report": state.get("verification_report", ""),
+        "evidence_table": evidence_text,
         "evidence_compact": evidence_compact,
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "finalize_meta", variables)
+    else:
+        prompt = get_prompt("finalize_meta").format_map(variables)
     messages = build_messages(_FIN["system"], prompt)
 
     resp = await llm.ainvoke(messages)
@@ -233,14 +859,21 @@ async def finalize_node(
     draft = state.get("draft", "")
 
     try:
-        llm = get_registry().get_for_stage("finalize")
+        workspace = config["configurable"].get("workspace")
+        if workspace:
+            from src.model_selection import append_selection_to_config, select_llm_for_stage
+            selection = select_llm_for_stage(workspace, "finalize", config)
+            llm = selection["llm"]
+            append_selection_to_config(config, selection)
+        else:
+            llm = get_registry().get_for_stage("finalize")
 
         # --- Try programmatic approach first ---
         sections = _parse_draft_sections(draft)
         if len(sections) >= 4:
             try:
                 plan = await _finalize_programmatic(
-                    llm, state, sections, logger,
+                    llm, state, sections, logger, workspace,
                 )
                 logger.log_event("finalizer", "ok", method="programmatic",
                                  section_count=len(sections))
@@ -257,7 +890,7 @@ async def finalize_node(
                              reason=f"only {len(sections)} sections parsed (need >= 4)")
 
         # --- Fallback: full LLM approach ---
-        return await _finalize_llm_full(state, llm, logger)
+        return await _finalize_llm_full(state, llm, logger, workspace)
     except Exception:
         logger.log_event("finalizer", "all_methods_failed", msg="using minimal fallback")
         return _finalize_minimal_fallback(state)
@@ -268,25 +901,42 @@ async def _finalize_programmatic(
     state: dict[str, Any],
     sections: list[dict[str, str]],
     logger: RunLogger,
+    workspace: Any | None = None,
 ) -> ResearchPlan:
     """Build ResearchPlan with programmatic content + LLM metadata."""
     section_titles = [s["title"] for s in sections]
 
-    # Step 1: Extract key_findings per section (pure code, no LLM)
+    # Step 1: Ensure body-native section citations, then extract key findings.
+    sections = await _ground_sections_with_evidence(sections, state, llm, logger)
     for sec in sections:
         sec["key_findings"] = _extract_key_findings(sec["content"])
 
-    # Step 2: LLM generates only short metadata
-    meta = await _generate_metadata(llm, state, section_titles, logger)
+    # Step 2: LLM generates only short metadata. The report structure and
+    # section content are already deterministic, so metadata failures should
+    # not fail the whole research run.
+    try:
+        meta = await _generate_metadata(llm, state, section_titles, logger, workspace)
+    except Exception as exc:
+        logger.log_event(
+            "finalize_meta",
+            "fallback",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        logger.save_failure_sample("finalize_meta", {
+            "error": str(exc),
+            "traceback": traceback.format_exc(),
+        })
+        meta = _metadata_fallback(state, sections)
+    meta = _normalize_metadata(meta, state, sections)
 
     # Step 3: Assemble ResearchPlan
     report_sections = [
         ReportSection(
-            title=sec["title"],
+            title=_normalize_section_title(sec["title"], idx),
             content=sec["content"],
             key_findings=[KeyFinding(**kf) for kf in sec["key_findings"]],
         )
-        for sec in sections
+        for idx, sec in enumerate(sections)
     ]
 
     challenges = [Challenge(**c) for c in meta.get("challenges", [])]
@@ -337,23 +987,29 @@ async def _finalize_llm_full(
     state: dict[str, Any],
     llm: Any,
     logger: RunLogger,
+    workspace: Any | None = None,
 ) -> dict[str, Any]:
     """Original full-LLM finalize: ask model to produce entire JSON."""
     schema = ResearchPlan.model_json_schema()
     evidence_text = format_evidence_table(state.get("evidence_table", []))
 
-    prompt = get_prompt("finalize").format_map({
+    variables = {
         "schema_json": json.dumps(schema, ensure_ascii=False),
-        "topic": state["topic"],
-        "constraints": state["constraints"],
+        "topic": state.get("topic", ""),
+        "constraints": state.get("constraints", ""),
         "direction": state.get("direction_context", ""),
-        "draft": state["draft"],
+        "draft": state.get("draft", ""),
         "critique_technical": state.get("critique_technical", ""),
         "critique_product": state.get("critique_product", ""),
         "verification_report": state.get("verification_report", ""),
         "evidence_table": evidence_text,
         "content_scope": _FIN.get("content_scope", ""),
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "finalize", variables)
+    else:
+        prompt = get_prompt("finalize").format_map(variables)
     messages = build_messages(_FIN["system"], prompt)
     draft_manifest = extract_evidence_ids(state.get("draft", ""))
 

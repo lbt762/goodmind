@@ -14,6 +14,27 @@
 topic: ""
 constraints: ""
 query_guidance: ""
+controller_guidance: ""
+success_criteria:
+  min_sources: 3
+  coverage_threshold: 70
+  citation_relevance: medium_or_high
+  required_dimensions: ""
+convergence_policy:
+  max_iterations: 12
+  max_search_rounds: 3
+  max_draft_rounds: 3
+  allow_backtrack_to_search: true
+  allow_backtrack_to_reports: true
+planning_policy:
+  min_perspectives: 2
+  max_perspectives: 8
+  min_review_angles: 2
+  adaptive: true
+prompt_overrides: {}
+model_policy:
+  stage_requirements: {}
+  score_adjustments: {}
 default_direction: ""
 directions: {}
 roles: {}

@@ -12,6 +12,7 @@ from langchain_core.runnables import RunnableConfig
 from src.constants import (
     CITATION_RELEVANCE_SAMPLE_SIZE,
     MIN_CITING_SENTENCE_LENGTH,
+    MIN_SECTION_CONTENT_CHARS,
     KEYWORD_RELEVANCE_HIGH_THRESHOLD,
     KEYWORD_RELEVANCE_MEDIUM_THRESHOLD,
 )
@@ -20,11 +21,138 @@ from src.logger import RunLogger
 _CITE_CONTEXT_PATTERN = re.compile(
     r"([^\n.]*?\[E(\d{3})\][^\n.]*\.?)",
 )
+_SECTION_EVIDENCE_LINE_RE = re.compile(
+    r"(?im)^[ \t]*Section evidence:.*(?:\r?\n|$)"
+)
+_FINAL_PLAN_SECTION_MIN_CHARS = max(MIN_SECTION_CONTENT_CHARS, 500)
 
 
 def _extract_cited_eids(text: str) -> set[str]:
     """Extract all cited EIDs from text. Returns a set for O(1) membership checks."""
     return {f"E{m}" for m in re.findall(r"\[E(\d{3})\]", text)}
+
+
+def _audit_final_plan_sections(final_plan: Any) -> dict[str, Any]:
+    """Measure whether final-plan sections are individually evidence-grounded."""
+    if not isinstance(final_plan, dict):
+        return {}
+
+    raw_sections = final_plan.get("sections", [])
+    if not isinstance(raw_sections, list):
+        raw_sections = []
+
+    section_metrics: list[dict[str, Any]] = []
+    uncited_sections: list[str] = []
+    short_sections: list[dict[str, Any]] = []
+    warning_sections: list[dict[str, Any]] = []
+
+    for index, section in enumerate(raw_sections, start=1):
+        if not isinstance(section, dict):
+            continue
+        title = str(section.get("title") or f"Section {index}").strip()
+        content = str(section.get("content") or "").strip()
+        findings_text = _stringify_key_findings(section.get("key_findings"))
+        auto_evidence_text = "\n".join(
+            _SECTION_EVIDENCE_LINE_RE.findall(content)
+        )
+        summary_cited = _extract_cited_eids(f"{findings_text}\n{auto_evidence_text}")
+        native_content = re.sub(
+            _SECTION_EVIDENCE_LINE_RE,
+            "",
+            content,
+        )
+        auto_cited = _extract_cited_eids(auto_evidence_text)
+        native_cited = _extract_cited_eids(native_content) - auto_cited
+        content_cited = native_cited | auto_cited
+        cited = content_cited | summary_cited
+        content_chars = len(content)
+        native_target = 2 if content_chars >= 800 else 1
+        native_warning = 0 < len(native_cited) < native_target
+
+        section_metrics.append({
+            "index": index,
+            "title": title,
+            "content_chars": content_chars,
+            "citation_count": len(cited),
+            "content_citation_count": len(content_cited),
+            "native_citation_count": len(native_cited),
+            "native_content_citation_count": len(native_cited),
+            "summary_citation_count": len(summary_cited),
+            "auto_citation_count": len(auto_cited),
+            "evidence_ids": sorted(cited),
+            "content_evidence_ids": sorted(content_cited),
+            "native_evidence_ids": sorted(native_cited),
+            "native_content_evidence_ids": sorted(native_cited),
+            "summary_evidence_ids": sorted(summary_cited),
+            "auto_evidence_ids": sorted(auto_cited),
+            "native_citation_target": native_target,
+            "native_citation_warning": native_warning,
+        })
+        if not cited:
+            uncited_sections.append(title)
+        elif native_warning:
+            warning_sections.append({
+                "title": title,
+                "native_content_citation_count": len(native_cited),
+                "target": native_target,
+            })
+        if content_chars < _FINAL_PLAN_SECTION_MIN_CHARS:
+            short_sections.append({
+                "title": title,
+                "content_chars": content_chars,
+            })
+
+    section_count = len(section_metrics)
+    cited_count = section_count - len(uncited_sections)
+    native_cited_count = sum(
+        1 for metric in section_metrics
+        if metric.get("native_citation_count", 0) > 0
+    )
+    auto_only_count = sum(
+        1 for metric in section_metrics
+        if (
+            metric.get("citation_count", 0) > 0
+            and metric.get("native_content_citation_count", 0) == 0
+        )
+    )
+    citation_coverage = cited_count / section_count if section_count else 0.0
+    native_citation_coverage = (
+        native_cited_count / section_count if section_count else 0.0
+    )
+
+    return {
+        "section_count": section_count,
+        "cited_section_count": cited_count,
+        "native_cited_section_count": native_cited_count,
+        "auto_only_section_count": auto_only_count,
+        "uncited_section_count": len(uncited_sections),
+        "citation_coverage_pct": round(citation_coverage * 100, 1),
+        "native_citation_coverage_pct": round(native_citation_coverage * 100, 1),
+        "uncited_sections": uncited_sections,
+        "short_section_count": len(short_sections),
+        "short_sections": short_sections,
+        "native_citation_warning_count": len(warning_sections),
+        "native_citation_warnings": warning_sections,
+        "min_section_chars": _FINAL_PLAN_SECTION_MIN_CHARS,
+        "sections": section_metrics,
+    }
+
+
+def _stringify_key_findings(raw_findings: Any) -> str:
+    if not isinstance(raw_findings, list):
+        return str(raw_findings or "")
+
+    parts: list[str] = []
+    for finding in raw_findings:
+        if isinstance(finding, dict):
+            parts.extend([
+                str(finding.get("finding") or ""),
+                str(finding.get("evidence_ids") or ""),
+                str(finding.get("significance") or ""),
+            ])
+        else:
+            parts.append(str(finding))
+    return "\n".join(parts)
 
 
 def _sample_citation_contexts(
@@ -187,6 +315,7 @@ async def coverage_audit_node(
     ]
 
     final_plan = state.get("final_plan")
+    final_plan_section_quality = _audit_final_plan_sections(final_plan)
     if final_plan:
         plan_text = json.dumps(final_plan, ensure_ascii=False)
         text_fields_extra = {"final_plan_json": plan_text}
@@ -266,6 +395,7 @@ async def coverage_audit_node(
         "per_stage_cited": per_stage,
         "source_tiers": tier_counts,
         "citation_relevance": relevance_summary,
+        "final_plan_section_quality": final_plan_section_quality,
     }
     logger.log_event("coverage_audit", "ok", **metrics)
     logger.save_json("coverage_audit.json", metrics)

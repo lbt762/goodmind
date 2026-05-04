@@ -54,20 +54,32 @@ async def verify_node(
     from src.reasoning_chain import ReasoningChain
 
     registry = get_registry()
-    llm = registry.get_for_stage("verify")
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(workspace, "verify", config)
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get_for_stage("verify")
 
     # Log model selection
     from src.node_logger import log_stage_model
-    provider = registry.get_stage_provider_name("verify")
+    provider = selection["provider"] if workspace else registry.get_stage_provider_name("verify")
     log_stage_model("verify", provider)
 
     evidence_table = state.get("evidence_table", [])
     evidence_text = format_evidence_table(evidence_table)
-    prompt_text = get_prompt("verify").format_map({
+    variables = {
         "topic": state["topic"],
         "draft": state.get("draft", ""),
         "evidence_table": evidence_text,
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt_text = build_workspace_prompt(workspace, "verify", variables)
+    else:
+        prompt_text = get_prompt("verify").format_map(variables)
 
     @retry(
         stop=stop_after_attempt(5),

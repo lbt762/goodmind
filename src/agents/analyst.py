@@ -43,11 +43,18 @@ async def deep_analysis_node(
 ) -> dict[str, Any]:
     """Cross-reference all perspective reports in a single LLM call."""
     registry = get_registry()
-    llm = registry.get_for_stage("deep_analysis")
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(workspace, "deep_analysis", config)
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get_for_stage("deep_analysis")
 
     # Log model selection
     from src.node_logger import log_stage_model
-    provider = registry.get_stage_provider_name("deep_analysis")
+    provider = selection["provider"] if workspace else registry.get_stage_provider_name("deep_analysis")
     log_stage_model("deep_analysis", provider)
 
     evidence_table = state.get("evidence_table", [])
@@ -56,7 +63,7 @@ async def deep_analysis_node(
     all_reports = build_all_reports_text(state)
 
     # Only trim evidence if total prompt approaches context limit
-    analysis_provider = registry.get_stage_provider_name("deep_analysis")
+    analysis_provider = provider
     budget = check_budget(all_reports + evidence_text, analysis_provider)
     if not budget["ok"]:
         max_ev_tokens = budget["limit"] - budget["tokens"] + budget["overflow"]
@@ -76,7 +83,7 @@ async def deep_analysis_node(
         interactions_text = "(none specified)"
 
     cfg = get_role_config("deep_analyst")
-    prompt_text = get_prompt("deep_analysis").format_map({
+    variables = {
         "topic": state["topic"],
         "constraints": state["constraints"],
         "all_reports": all_reports,
@@ -84,7 +91,12 @@ async def deep_analysis_node(
         "evidence_table": evidence_text,
         "interactions": interactions_text,
         "aspects": _get_aspects(),
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt_text = build_workspace_prompt(workspace, "deep_analysis", variables)
+    else:
+        prompt_text = get_prompt("deep_analysis").format_map(variables)
     messages = build_messages(cfg["system"], prompt_text)
 
     chain_data = state.get("reasoning_chain") or []

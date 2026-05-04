@@ -34,7 +34,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from src.logger import RunLogger
-from src.reasoning_chain import ReasoningChain
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -141,11 +140,7 @@ class MemoryQueryRequest(BaseModel):
 # ---------------------------------------------------------------------------
 async def _run_pipeline(run_id: str, topic: str, constraints: str, direction: str | None) -> None:
     """Execute the full pipeline as a background task."""
-    from src.config import build_direction_context, get_research_direction_config
-    from src.agents.providers import build_providers
-    from src.container import build as build_container
-    from src.graph import build_graph
-    from src.output import plan_to_markdown_fallback
+    from main import build_initial_state, run_workspace
 
     task = _tasks[run_id]
     task["status"] = "running"
@@ -154,88 +149,21 @@ async def _run_pipeline(run_id: str, topic: str, constraints: str, direction: st
     logger = RunLogger(run_id=run_id)
     logger.log_event("pipeline", "start", run_id=run_id)
 
-    direction_cfg = get_research_direction_config(direction or os.getenv("RESEARCH_DIRECTION"))
-    direction_context = build_direction_context(direction_cfg)
-
     try:
-        providers = build_providers()
-        container = build_container("default")
-        graph = build_graph()
-        config = {
-            "configurable": {
-                "thread_id": run_id,
-                "providers": providers,
-                "logger": logger,
-                "memory": container.memory,
-                "experience": container.experience,
-            },
-        }
-
-        initial_state = {
-            "topic": topic,
-            "constraints": constraints,
-            "direction_context": direction_context,
-            "perspectives": [],
-            "review_angles": [],
-            "queries": [],
-            "reports": [],
-            "reviews": [],
-            "sources": [],
-            "search_diagnostics": [],
-            "augmented_reports": [],
-            "routing_signals": {},
-            "memory_hits": [],
-            "evidence_table": [],
-            "deep_analysis": "",
-            "draft": "",
-            "verification_report": "",
-            "critique_technical": "",
-            "critique_product": "",
-            "reasoning_chain": ReasoningChain(),
-            "chain_check_result": {},
-            "_draft_retries": 0,
-            "_draft_feedback": "",
-            "final_plan": None,
-            "final_markdown": "",
-        }
-
-        result = dict(initial_state)
-        completed_nodes: list[str] = []
-
-        async for chunk in graph.astream(
-            initial_state, config=config, stream_mode="updates",
-        ):
-            for node_name, update in chunk.items():
-                if node_name.startswith("__"):
-                    continue
-                if update:
-                    result.update(update)
-                label = _NODE_LABELS.get(node_name, node_name)
-                completed_nodes.append(node_name)
-                logger.log_event("node_complete", "ok", node=node_name)
-
-                for key, value in (update or {}).items():
-                    if key in _TEXT_KEYS and isinstance(value, str) and value:
-                        logger.save_text(f"{key}.txt", value)
-
-                _broadcast(run_id, {
-                    "type": "node_complete",
-                    "node": node_name,
-                    "label": label,
-                    "completed": len(completed_nodes),
-                    "total": len(_NODE_LABELS),
-                })
-
-        plan = result.get("final_plan")
+        initial_state = build_initial_state(
+            run_id=run_id,
+            topic=topic,
+            constraints=constraints,
+            direction=direction,
+        )
+        result = await run_workspace(initial_state=initial_state, logger=logger)
+        legacy = result.get("legacy", {})
+        plan = legacy.get("final_plan")
         if plan is None:
             raise RuntimeError("Pipeline completed without a final plan.")
 
-        logger.save_json("final_plan.json", plan)
-        md = result.get("final_markdown") or plan_to_markdown_fallback(plan)
-        logger.save_text("final_plan.md", md)
-
         source_count = len(plan.get("sources", []))
-        logger.log_event("pipeline", "ok", final_source_count=source_count)
+        md = legacy.get("final_markdown", "")
 
         task["status"] = "completed"
         task["result"] = {

@@ -490,6 +490,14 @@ prompts:
 
     QUALITY REQUIREMENTS:
     - Cite [E###] for external research claims. Your own analysis and engineering judgment need no citation.
+    - Every final main section must include at least one [E###] citation inside
+      its own body argument sentences; sections of 800+ characters should aim
+      for at least two body-native citations.
+    - Do not concentrate citations only in Evidence Accountability, key findings,
+      endnotes, footnotes, or a "Section evidence" line. Those do not count as
+      section grounding.
+    - Write citations as part of reasoning sentences, e.g. because source A shows
+      B, this section recommends C [E012].
     - Prefer FEWER, DEEPER insights over many shallow ones
     - Do NOT invent statistics or paper references
     - The report should read as YOUR reasoned opinion backed by evidence, not a citation dump.
@@ -531,13 +539,18 @@ prompts:
        check compliance. Is each section citing ONLY its assigned primary EIDs?
     6. EVIDENCE ACCOUNTABILITY APPENDIX: The draft MUST end with an "Evidence Accountability"
        appendix listing every EID as CITED (with section name) or EXCLUDED (with reason).
-       If this appendix is missing, ADD IT.
+       If this appendix is missing, ADD IT. This appendix is only an index; it does
+       not satisfy section grounding.
     7. Which claims lack evidence IDs? Either add the correct [E###] reference or remove the claim.
     8. DEPTH CHECK: Does each empirical finding include benchmark name, dataset, metric, and
        exact improvement number? If not, look for these details in the evidence table.
     9. CITATION RELEVANCE CHECK: Review the NLI analysis above. For each LOW-relevance
        citation listed, either remove it or replace it with a more relevant evidence ID.
        Never force-cite to increase count.
+    10. BODY-NATIVE SECTION CITATIONS: Every final main section must contain [E###]
+        citations inside its own argument paragraphs. If a section only has citations
+        in Evidence Accountability, key findings, footnotes, endnotes, or "Section evidence",
+        rewrite that section body so the evidence appears in natural reasoning sentences.
 
     OUTPUT: Write the complete revised draft (not just the changes). Preserve the overall
     structure but fix every issue you found. Mark any remaining unresolvable gaps as [NEEDS DATA].
@@ -750,6 +763,9 @@ prompts:
     - Do NOT add citations that were not in the draft.
     - Do NOT write a "Sources" section — sources are generated programmatically.
     - Evidence tagged [UNCITABLE] MUST NOT be cited for quantitative claims.
+    - Each sections[].content value must contain its own body-native [E###]
+      citations in reasoning sentences. Do not satisfy grounding through
+      key_findings, endnotes, Evidence Accountability, or "Section evidence".
 
     [UNVERIFIED] REDUCTION:
     - Target: at most 3 [UNVERIFIED] markers. Use the verification report verdicts:
@@ -813,6 +829,7 @@ prompts:
     5. sources: at least 3 items (or leave empty — programmatic fill)
     6. research_question: >= 20 characters
     7. All [E###] citations from draft preserved (do not add new ones for density)
+    8. Every section content has native body citations; no Section evidence lines
 
     Return ONLY the JSON object. No explanation, no markdown outside the JSON.
 

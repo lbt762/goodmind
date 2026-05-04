@@ -69,6 +69,21 @@ async def search_node(
     topic = state["topic"]
     cfg = load_project_config()
     search_cfg = cfg.get("search", {})
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        workspace_search = (
+            workspace.get("configuration", {})
+            .get("active", {})
+            .get("search", {})
+        )
+        if isinstance(workspace_search, dict):
+            merged_search = dict(search_cfg)
+            for key, value in workspace_search.items():
+                if isinstance(value, list) and isinstance(merged_search.get(key), list):
+                    merged_search[key] = merged_search[key] + value
+                elif value:
+                    merged_search[key] = value
+            search_cfg = merged_search
     templates = search_cfg.get("enrichment_queries", [])
     base_queries = [topic]
     for tmpl in templates:

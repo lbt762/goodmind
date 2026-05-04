@@ -170,6 +170,11 @@
   },
   
   "stage_requirements": {
+    "controller": {
+      "reasoning": 0.5,
+      "structured_output": 0.3,
+      "speed": 0.2
+    },
     "meta_planner": {
       "reasoning": 0.7,
       "structured_output": 0.2,

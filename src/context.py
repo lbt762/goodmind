@@ -194,3 +194,137 @@ def compact_reports_for_downstream(
         compacted = compact_report(text, max_chars_per_report)
         parts.append(f"## {name} Report (compacted)\n{compacted}")
     return "\n\n".join(parts)
+
+
+class ContextPacketBuilder:
+    """Build bounded node context from the shared workspace.
+
+    Nodes may inspect the full WorkspaceState for control decisions, but LLM
+    prompts should consume context packets. This prevents the shared blackboard
+    from turning into unbounded prompt input.
+    """
+
+    def __init__(
+        self,
+        workspace: dict[str, Any],
+        *,
+        max_artifact_chars: int = 6000,
+        max_evidence_items: int = 40,
+    ) -> None:
+        self.workspace = workspace
+        self.max_artifact_chars = max_artifact_chars
+        self.max_evidence_items = max_evidence_items
+
+    def build(self, purpose: str) -> dict[str, Any]:
+        goal = self.workspace.get("goal", {})
+        plan = self.workspace.get("plan", {})
+        quality = self.workspace.get("quality", {})
+        evidence = self.workspace.get("evidence", {})
+        return {
+            "purpose": purpose,
+            "goal": {
+                "topic": goal.get("topic", ""),
+                "constraints": goal.get("constraints", ""),
+                "direction_context": goal.get("direction_context", ""),
+            },
+            "plan": {
+                "perspectives": plan.get("perspectives", []),
+                "review_angles": plan.get("review_angles", []),
+                "open_questions": plan.get("open_questions", []),
+                "current_strategy": plan.get("current_strategy", ""),
+            },
+            "quality": quality,
+            "evidence": {
+                "source_count": len(evidence.get("sources", []) or []),
+                "table": (evidence.get("table", []) or [])[: self.max_evidence_items],
+            },
+            "artifacts": self._artifact_summaries(),
+            "sections": self._section_summaries(),
+            "open_issues": self._open_issue_summaries(),
+            "evidence_links": self._evidence_link_summaries(),
+            "recent_decisions": (
+                self.workspace.get("control", {}).get("decision_history", [])[-5:]
+            ),
+        }
+
+    def _artifact_summaries(self) -> list[dict[str, Any]]:
+        artifacts = self.workspace.get("artifacts", {}) or {}
+        packets: list[dict[str, Any]] = []
+        total_chars = 0
+        for item in artifacts.values():
+            if item.get("status") not in (None, "active", "draft"):
+                continue
+            summary = item.get("summary") or item.get("content", "")[:500]
+            total_chars += len(summary)
+            if total_chars > self.max_artifact_chars:
+                packets.append({
+                    "id": item.get("id"),
+                    "type": item.get("type"),
+                    "title": item.get("title"),
+                    "summary": "(truncated from context packet)",
+                })
+                break
+            packets.append({
+                "id": item.get("id"),
+                "type": item.get("type"),
+                "title": item.get("title"),
+                "summary": summary,
+                "evidence_ids": item.get("evidence_ids", []),
+            })
+        return packets
+
+    def _section_summaries(self) -> list[dict[str, Any]]:
+        sections = self.workspace.get("sections", {}) or {}
+        packets: list[dict[str, Any]] = []
+        for item in sections.values():
+            if item.get("status") in {"superseded", "failed"}:
+                continue
+            content = item.get("content", "")
+            packets.append({
+                "id": item.get("id"),
+                "artifact_id": item.get("artifact_id"),
+                "title": item.get("title"),
+                "role": item.get("role", "body"),
+                "status": item.get("status", "active"),
+                "revision": item.get("revision", 0),
+                "summary": content[:500],
+                "evidence_ids": item.get("evidence_ids", []),
+                "issue_ids": item.get("issue_ids", []),
+            })
+            if len(packets) >= 20:
+                break
+        return packets
+
+    def _open_issue_summaries(self) -> list[dict[str, Any]]:
+        issues = self.workspace.get("issues", {}) or {}
+        packets: list[dict[str, Any]] = []
+        for item in issues.values():
+            if item.get("status", "open") not in {"open", "assigned"}:
+                continue
+            packets.append({
+                "id": item.get("id"),
+                "type": item.get("type"),
+                "severity": item.get("severity"),
+                "target_type": item.get("target_type"),
+                "target_id": item.get("target_id"),
+                "rationale": item.get("rationale", ""),
+            })
+            if len(packets) >= 20:
+                break
+        return packets
+
+    def _evidence_link_summaries(self) -> list[dict[str, Any]]:
+        links = self.workspace.get("evidence_links", {}) or {}
+        packets: list[dict[str, Any]] = []
+        for item in links.values():
+            packets.append({
+                "id": item.get("id"),
+                "evidence_id": item.get("evidence_id"),
+                "target_type": item.get("target_type"),
+                "target_id": item.get("target_id"),
+                "relation": item.get("relation", "supports"),
+                "cited_in_body": item.get("cited_in_body", False),
+            })
+            if len(packets) >= 40:
+                break
+        return packets

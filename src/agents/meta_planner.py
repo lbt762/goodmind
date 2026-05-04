@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -12,9 +13,12 @@ from src.error_handling import safe_json_loads
 from src.project import get_prompt
 from src.utils import build_messages, extract_json_from_response, extract_text_from_response
 
-MIN_PERSPECTIVES = 3
-MAX_PERSPECTIVES = 6
-MIN_REVIEW_ANGLES = 2
+DEFAULT_PLANNING_POLICY = {
+    "min_perspectives": 3,
+    "max_perspectives": 6,
+    "min_review_angles": 2,
+    "adaptive": True,
+}
 
 
 def _build_capability_rankings_info(registry: Any) -> str:
@@ -79,13 +83,80 @@ def _validate_review_angles(angles: list[dict]) -> list[dict]:
     return valid
 
 
+def _resolve_planning_policy(
+    state: dict[str, Any],
+    workspace: dict[str, Any] | None,
+    project_cfg: dict[str, Any],
+) -> dict[str, int | bool]:
+    policy = {
+        **DEFAULT_PLANNING_POLICY,
+        **(project_cfg.get("planning_policy") or {}),
+    }
+    if workspace:
+        active = workspace.get("configuration", {}).get("active", {})
+        policy.update(active.get("planning_policy") or {})
+
+    min_p = _coerce_int(policy.get("min_perspectives"), 3)
+    max_p = _coerce_int(policy.get("max_perspectives"), 6)
+    min_review = _coerce_int(policy.get("min_review_angles"), 2)
+    adaptive = bool(policy.get("adaptive", True))
+
+    if adaptive:
+        suggested = _suggest_perspective_count(state)
+        max_p = max(max_p, suggested)
+        max_p = min(max_p, 10)
+        min_p = max(1, min(max(min_p, suggested), max_p))
+    else:
+        max_p = max(min_p, max_p)
+
+    return {
+        "min_perspectives": min_p,
+        "max_perspectives": max_p,
+        "min_review_angles": max(1, min_review),
+        "adaptive": adaptive,
+    }
+
+
+def _coerce_int(value: Any, fallback: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _suggest_perspective_count(state: dict[str, Any]) -> int:
+    text = "\n".join(
+        str(state.get(key, "") or "")
+        for key in ("topic", "constraints", "direction_context")
+    )
+    chars = len(text)
+    explicit_decisions = len(
+        set(re.findall(r"(?:决策|decision)\s*\d+", text, flags=re.IGNORECASE))
+    )
+    bullets = len(re.findall(r"(?m)^\s*[-*]\s+", text))
+    if explicit_decisions >= 4 or chars > 8000 or bullets > 25:
+        return 7
+    if explicit_decisions >= 3 or chars > 3500 or bullets > 12:
+        return 5
+    if explicit_decisions >= 2 or chars > 1500:
+        return 4
+    return 3
+
+
 async def meta_planner_node(
     state: dict[str, Any],
     config: RunnableConfig,
 ) -> dict[str, Any]:
     """Determine research perspectives and review angles based on topic."""
     registry = get_registry()
-    llm = registry.get_for_stage("meta_planner")
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(workspace, "meta_planner", config)
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get_for_stage("meta_planner")
 
     capability_info = _build_capability_rankings_info(registry)
 
@@ -95,16 +166,28 @@ async def meta_planner_node(
     from src.project import load_project_config
     project_cfg = load_project_config()
     query_guidance = project_cfg.get("query_guidance", "")
+    if workspace:
+        query_guidance = (
+            workspace.get("configuration", {})
+            .get("active", {})
+            .get("query_guidance", query_guidance)
+        )
+    planning_policy = _resolve_planning_policy(state, workspace, project_cfg)
 
-    prompt = get_prompt("meta_planner").format_map({
+    variables = {
         "topic": state["topic"],
         "constraints": state["constraints"],
         "query_guidance": query_guidance or "(none provided)",
         "capability_rankings": capability_info,
-        "min_perspectives": MIN_PERSPECTIVES,
-        "max_perspectives": MAX_PERSPECTIVES,
-        "min_review_angles": MIN_REVIEW_ANGLES,
-    })
+        "min_perspectives": planning_policy["min_perspectives"],
+        "max_perspectives": planning_policy["max_perspectives"],
+        "min_review_angles": planning_policy["min_review_angles"],
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "meta_planner", variables)
+    else:
+        prompt = get_prompt("meta_planner").format_map(variables)
 
     system = (
         "You are a research planning specialist. "
@@ -123,15 +206,20 @@ async def meta_planner_node(
     review_angles = _validate_review_angles(result.get("review_angles", []))
 
     # Ensure minimums
-    if len(perspectives) < MIN_PERSPECTIVES:
+    min_perspectives = int(planning_policy["min_perspectives"])
+    max_perspectives = int(planning_policy["max_perspectives"])
+    min_review_angles = int(planning_policy["min_review_angles"])
+    if len(perspectives) < min_perspectives:
         raise ValueError(
             f"meta_planner returned {len(perspectives)} perspectives "
-            f"(minimum: {MIN_PERSPECTIVES})"
+            f"(minimum: {min_perspectives})"
         )
-    if len(review_angles) < MIN_REVIEW_ANGLES:
+    if len(perspectives) > max_perspectives:
+        perspectives = perspectives[:max_perspectives]
+    if len(review_angles) < min_review_angles:
         raise ValueError(
             f"meta_planner returned {len(review_angles)} review angles "
-            f"(minimum: {MIN_REVIEW_ANGLES})"
+            f"(minimum: {min_review_angles})"
         )
 
     # Resolve each perspective's provider via capability matching.
@@ -154,6 +242,7 @@ async def meta_planner_node(
                 status="ok",
                 perspective_count=len(perspectives),
                 review_angle_count=len(review_angles),
+                planning_policy=planning_policy,
                 perspectives=[{
                     "name": p["name"],
                     "requirements": p["requirements"],

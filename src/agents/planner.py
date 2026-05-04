@@ -50,11 +50,18 @@ def _build_routing_hints(signals: dict[str, Any]) -> str:
 
 async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str, Any]:
     registry = get_registry()
-    llm = registry.get_for_stage("draft")
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(workspace, "draft", config)
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get_for_stage("draft")
 
     # Log model selection
     from src.node_logger import log_stage_model
-    provider = registry.get_stage_provider_name("draft")
+    provider = selection["provider"] if workspace else registry.get_stage_provider_name("draft")
     log_stage_model("draft", provider)
 
     chain_data = state.get("reasoning_chain") or []
@@ -64,13 +71,13 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
     # Research needs full reports for comprehensive synthesis — no compaction.
     all_reports = build_all_reports_text(state)
 
-    draft_provider = registry.get_stage_provider_name("draft")
+    draft_provider = provider
     budget = check_budget(all_reports + evidence_text, draft_provider)
     if not budget["ok"]:
         max_ev_tokens = budget["limit"] - budget["tokens"] + budget["overflow"]
         evidence_text = trim_evidence_table(evidence_text, max(1000, max_ev_tokens))
 
-    prompt = get_prompt("draft").format_map({
+    variables = {
         "topic": state["topic"],
         "constraints": state["constraints"],
         "direction": state.get("direction_context", ""),
@@ -80,7 +87,13 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         "evidence_table": evidence_text,
         "safety_requirement": _PLAN.get("safety_requirement", ""),
         "routing_hints": _build_routing_hints(signals),
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "draft", variables)
+    else:
+        prompt = get_prompt("draft").format_map(variables)
+    prompt += _final_document_title_policy()
     # Draft gate retry: append the failed draft + specific feedback so the LLM
     # revises incrementally. Without this, it would regenerate from scratch and
     # likely produce the same structural issues.
@@ -135,3 +148,23 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         evidence_ids=eids,
     )
     return {"draft": text, "reasoning_chain": chain.to_list()}
+
+
+def _final_document_title_policy() -> str:
+    return (
+        "\n\n--- FINAL DOCUMENT TITLE POLICY ---\n"
+        "You are responsible for the final reader-facing section titles in the draft.\n"
+        "Use top-level Markdown headings (#) only for final document sections, not "
+        "for code comments, numbered implementation steps, or internal notes.\n"
+        "Use concise, polished titles that describe the decision or deliverable.\n"
+        "Avoid generic titles such as \"Final table\", \"Summary\", \"Section 4\", "
+        "\"Option B\", or one-word headings.\n"
+        "Each top-level section title should be stable enough for final_plan.sections[].title.\n"
+        "Good examples:\n"
+        "# Decision 1: Model Complexity Upgrade Path\n"
+        "# Decision 2: Prerequisite Graph Granularity\n"
+        "# Decision 3: Knowledge Graph Adoption Boundary\n"
+        "# Integrated Decision Matrix\n"
+        "# 90-Day Implementation Roadmap\n"
+        "Keep all evidence citations [E###] in the body of the relevant section."
+    )

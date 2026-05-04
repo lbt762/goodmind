@@ -160,6 +160,11 @@ MUTABLE_SECTIONS = {
     "topic",
     "constraints",
     "query_guidance",
+    "controller_guidance",
+    "success_criteria",
+    "convergence_policy",
+    "prompt_overrides",
+    "model_policy",
     "default_direction",
     "directions",
     "roles",
@@ -172,6 +177,26 @@ SYSTEM_PROMPT = """\
 You are a research pipeline configurator. Your job is to help the user define
 a research direction, then produce the domain-specific YAML configuration for
 a multi-agent research pipeline.
+
+CURRENT ARCHITECTURE UPDATE:
+GoodMind now runs as a WorkspaceState-based controller agent. project.yaml is
+only the initial seed. During a run, WorkspaceState may patch query guidance,
+prompt overrides, search enrichment, convergence policy, and model policy when
+quality is weak. Generate configuration that initializes this runtime workspace,
+not a fixed DAG.
+
+You MUST include these additional top-level keys:
+- controller_guidance: >- runtime strategy for the controller.
+- success_criteria: dict with min_sources, coverage_threshold,
+  citation_relevance, and required_dimensions.
+- convergence_policy: dict with max_iterations, max_search_rounds,
+  max_draft_rounds, allow_backtrack_to_search, allow_backtrack_to_reports.
+- prompt_overrides: dict of short guidance snippets keyed by prompt names
+  such as controller, meta_planner, query, report_v2, draft, review_v2,
+  finalize. Do not generate full prompt templates.
+- model_policy: dict with stage_requirements for LLM stages only. Use
+  capability weights such as reasoning, structured_output, speed,
+  long_context, grounding. Do not include provider API keys or secrets.
 
 ## How the pipeline works (you must understand this to generate good config)
 
@@ -319,6 +344,9 @@ def _validate_config(cfg: dict[str, Any]) -> list[str]:
     # Top-level types
     for key, expected in [
         ("topic", str), ("constraints", str), ("query_guidance", str),
+        ("controller_guidance", str), ("success_criteria", dict),
+        ("convergence_policy", dict), ("prompt_overrides", dict),
+        ("model_policy", dict),
         ("default_direction", str), ("directions", dict),
         ("roles", dict), ("search", dict),
     ]:

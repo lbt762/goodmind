@@ -219,7 +219,7 @@ async def report_augment_node(
             continue
 
         # Pick an LLM for augmentation via tag matching
-        llm = registry.match_instance(["reasoning"])
+        llm = registry.match_instance({"reasoning": 1.0})
 
         augment_prompt = (
             f"Your previous report on this topic was insufficient.\n"

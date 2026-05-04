@@ -7,6 +7,7 @@
 - **动态视角规划** — meta-planner 根据 topic 自动生成 3-6 个研究视角，无需硬编码
 - **标签匹配选模型** — providers.json 声明能力标签，系统按需求自动匹配
 - **程序化 finalizer** — draft 内容代码直填 JSON，LLM 只生成短元数据，杜绝内容压缩
+- **正文原生证据融合** — finalizer 对缺少正文引用的章节做局部重写，把 `[E###]` 写入论证句，而不是追加尾注
 - **RunnableConfig 注入** — 标准 LangGraph 模式，graph 构建一次可复用
 - **Send 并行容错** — LangGraph Send API 实现并行，每个视角独立 checkpoint，单个失败不影响其他
 - **多层质量门控** — report 质量门 + draft 预检 + verify ReAct agent + chain_check + coverage_audit
@@ -98,8 +99,8 @@ START → meta_planner (动态规划 N 个研究视角 + M 个评审角度)
       → verify (ReAct agent + evidence 工具, 逐条声明核查)
       → chain_check (推理链完整性 DAG 验证)
       → [Send ×M] run_review (每个评审角度独立实例)
-      → review_sync → finalize (程序化 content 填充 + LLM 短元数据)
-      → coverage_audit (引用覆盖率 + NLI 相关性)
+      → review_sync → finalize (程序化 content 填充 + 章节级证据融合 + LLM 短元数据)
+      → coverage_audit (引用覆盖率 + 正文原生引用审计 + NLI 相关性)
       → markdown → END
 ```
 
@@ -164,6 +165,7 @@ draft 阶段强制要求**推理链与引用的平衡**：
 
 - **引用要求**：每节 ≥4 个 [E###]，全文 ≥15 个唯一引用
 - **推理要求**：每 3 个引用必须包含 ≥1 个推理链
+- **正文原生引用要求**：最终主章节必须在 `final_plan.sections[].content` 的正文论证句中自然出现 `[E###]`
 - **推理链类型**：
   - 交叉引用："[E001] 显示 X，而 [E005] 证明 Y，表明 Z..."
   - 因果推断："因为 [E012] 确立 A，且 [E018] 显示 B 导致 C，可推断..."
@@ -171,6 +173,20 @@ draft 阶段强制要求**推理链与引用的平衡**：
   - 矛盾调和："虽然 [E007] 声称 X，但 [E015] 提供反证，可通过...调和"
 
 **质量标准**：10 个引用无推理 < 5 个引用有深度综合
+
+## 正文原生证据引用
+
+`final_plan.sections[].key_findings` 仍保留为结构化摘要和索引，但不再作为章节正文证据通过条件。最终章节的证据引用必须写入 `content` 的自然论证句，例如“由于某来源显示了关键约束，因此该方案应优先采用保守路径 [E012]”。
+
+finalizer 会为缺少正文引用或引用过弱的章节构建候选证据包，结合 evidence_table、deep_analysis、perspective reports、review 批评点做一次章节级局部重写。重写只改章节正文，不改标题和章节意图；如果重写失败，系统保留原章节并让 `coverage_audit` 暴露 blocker，而不是追加 `Section evidence:` 尾注伪通过。
+
+`coverage_audit.final_plan_section_quality` 会区分：
+
+- `native_content_citation_count`：正文 `content` 中的原生 `[E###]` 引用
+- `summary_citation_count`：`key_findings`、`Section evidence:` 等摘要或后补引用
+- `auto_only_section_count`：只有摘要/后补引用、没有正文原生引用的章节数
+
+每个最终章节至少需要 1 个正文原生 `[E###]`；800 字以上章节目标至少 2 个。低于目标会记录 warning，完全缺少正文原生引用会阻止收敛。
 
 ## 视角规划原则
 
@@ -198,10 +214,11 @@ meta_planner 遵循**独立性 + 覆盖面**双重约束：
 | `src/models.py` | Pydantic v2 输出 schema（`ResearchPlan`） |
 | `src/agents/meta_planner.py` | 动态视角规划 + 标签需求声明 |
 | `src/agents/researcher.py` | Send worker: `generate_query_node` + `write_report_node`（单视角） |
-| `src/agents/finalizer.py` | 程序化 draft→JSON + LLM 短元数据 |
+| `src/agents/finalizer.py` | 程序化 draft→JSON + 章节级正文证据融合 + LLM 短元数据 |
 | `src/agents/providers.py` | ProviderRegistry + 标签匹配（含经验可靠性惩罚） |
 | `src/agents/verifier.py` | ReAct agent + evidence 工具逐条核查 |
 | `src/nodes/draft_gate.py` | draft 程序化预检（字数/引用/章节），不合格打回修补 |
+| `src/nodes/coverage_audit.py` | evidence 利用率、引用相关性、final_plan 章节正文引用审计 |
 | `src/experience.py` | 经验存储 + trace 分析 + 动态规则推导 |
 | `src/policy.py` | 策略运行时：硬规则 / 软规则 / 经验动态规则 |
 | `src/context.py` | 上下文预算管理（token 估算 + evidence 裁剪） |

@@ -77,20 +77,32 @@ async def self_refine_node(
 ) -> dict[str, Any]:
     """One round of self-critique and revision on the draft."""
     registry = get_registry()
-    llm = registry.get_for_stage("self_refine")
+    workspace = config["configurable"].get("workspace")
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(workspace, "self_refine", config)
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get_for_stage("self_refine")
 
     nli_feedback = await _check_citation_relevance(
         state["draft"], state.get("evidence_table", []),
     )
-    prompt = get_prompt("self_refine").format_map({
+    variables = {
         "topic": state["topic"],
         "draft": state["draft"],
         "evidence_table": format_evidence_table(state.get("evidence_table", [])),
         "low_relevance_citations": nli_feedback or "None detected.",
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "self_refine", variables)
+    else:
+        prompt = get_prompt("self_refine").format_map(variables)
     messages = build_messages(_CFG["system"], prompt)
 
-    provider = registry.get_stage_provider_name("self_refine")
+    provider = selection["provider"] if workspace else registry.get_stage_provider_name("self_refine")
 
     def _is_connection_error(e: Exception) -> bool:
         return "Connection error" in str(e) or "APIConnectionError" in type(e).__name__

@@ -65,16 +65,31 @@ async def generate_query_node(
 ) -> dict[str, Any]:
     """Generate search queries for a single perspective (Send worker)."""
     perspective = state["perspective"]
+    workspace = config["configurable"].get("workspace")
     registry = get_registry()
-    llm = registry.get(perspective.get("provider", "gpt"))
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(
+            workspace, "generate_query", config,
+            perspective.get("requirements"),
+        )
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get(perspective.get("provider", "gpt"))
 
-    prompt = get_prompt("query").format_map({
+    variables = {
         "perspective": perspective.get("description", perspective["name"]),
         "topic": state["topic"],
         "constraints": state["constraints"],
         "direction": state.get("direction_context", ""),
         "guidance": perspective.get("query_guidance", _CFG.get("query_guidance", "")),
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "query", variables)
+    else:
+        prompt = get_prompt("query").format_map(variables)
     resp = await llm.ainvoke(build_messages(get_prompt("query_system"), prompt))
     text = _extract_query_lines(resp.content, state["topic"])
 
@@ -109,8 +124,18 @@ async def write_report_node(
     Evidence is already high-quality from search → url_verify pipeline.
     """
     perspective = state["perspective"]
+    workspace = config["configurable"].get("workspace")
     registry = get_registry()
-    llm = registry.get(perspective.get("provider", "gpt"))
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(
+            workspace, "write_report", config,
+            perspective.get("requirements"),
+        )
+        llm = selection["llm"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get(perspective.get("provider", "gpt"))
 
     # Prefer structured evidence table; fall back to raw search results
     # if evidence hasn't been built yet (shouldn't happen in normal flow).
@@ -124,7 +149,7 @@ async def write_report_node(
     rag_hits = await memory_query_enhanced(rag_query, top_k=3)
     rag_text = _format_rag_hits(rag_hits)
 
-    prompt = get_prompt("report_v2").format_map({
+    variables = {
         "perspective_name": perspective["name"],
         "perspective_description": perspective.get("description", ""),
         "perspective_focus": perspective.get("focus", ""),
@@ -133,7 +158,12 @@ async def write_report_node(
         "direction": state.get("direction_context", ""),
         "sources_json": evidence_text,
         "rag_knowledge": rag_text,
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "report_v2", variables)
+    else:
+        prompt = get_prompt("report_v2").format_map(variables)
 
     system = (
         f"You are a research specialist investigating: {perspective['name']}. "

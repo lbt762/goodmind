@@ -31,9 +31,19 @@ async def run_review_node(
     Returns: {"reviews": [one_review_dict]}
     """
     angle = state["review_angle"]
+    workspace = config["configurable"].get("workspace")
     registry = get_registry()
     provider_name = angle.get("provider", "gpt")
-    llm = registry.get(provider_name)
+    if workspace:
+        from src.model_selection import append_selection_to_config, select_llm_for_stage
+        selection = select_llm_for_stage(
+            workspace, "review", config, angle.get("requirements"),
+        )
+        llm = selection["llm"]
+        provider_name = selection["provider"]
+        append_selection_to_config(config, selection)
+    else:
+        llm = registry.get(provider_name)
 
     # Split evidence: full detail for cited items, compact for uncited
     draft = state.get("draft", "")
@@ -42,14 +52,19 @@ async def run_review_node(
         state.get("evidence_table", []), cited_eids,
     )
 
-    prompt = get_prompt("review_v2").format_map({
+    variables = {
         "topic": state["topic"],
         "review_name": angle["name"],
         "review_focus": angle.get("focus", ""),
         "draft": draft,
         "verification_report": state.get("verification_report", ""),
         "evidence_table": evidence_text,
-    })
+    }
+    if workspace:
+        from src.workspace_prompts import build_workspace_prompt
+        prompt = build_workspace_prompt(workspace, "review_v2", variables)
+    else:
+        prompt = get_prompt("review_v2").format_map(variables)
 
     system = (
         f"You are a research reviewer with focus: {angle['name']}. "

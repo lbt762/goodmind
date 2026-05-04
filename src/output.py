@@ -89,10 +89,21 @@ async def markdown_node(
         return {"final_markdown": ""}
 
     try:
-        llm = get_registry().get_for_stage("markdown")
-        prompt = get_prompt("markdown").format_map({
-            "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
-        })
+        workspace = config["configurable"].get("workspace")
+        if workspace:
+            from src.model_selection import append_selection_to_config, select_llm_for_stage
+            selection = select_llm_for_stage(workspace, "markdown", config)
+            llm = selection["llm"]
+            append_selection_to_config(config, selection)
+            from src.workspace_prompts import build_workspace_prompt
+            prompt = build_workspace_prompt(workspace, "markdown", {
+                "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
+            })
+        else:
+            llm = get_registry().get_for_stage("markdown")
+            prompt = get_prompt("markdown").format_map({
+                "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
+            })
         resp = await llm.ainvoke(
             build_messages(_MW["system"], prompt),
         )
