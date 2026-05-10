@@ -2,9 +2,11 @@
 
 ## Project Structure & Module Organization
 
-This repository is a Python multi-agent research pipeline built around LangGraph. Top-level entrypoints include `main.py` for the pipeline, `server.py` for the FastAPI API, `configure.py` for `project.yaml`, `ingest.py` for search/text/file data, and `workspace.py` for project switching.
+This repository is a Python multi-agent research pipeline built around LangGraph. Top-level entrypoints include `main.py` for the CLI pipeline, `configure.py` for `project.yaml`, `ingest.py` for search/text/file data, and `workspace.py` for project switching.
 
-Core package code lives in `src/`: `src/agents/` for agent stages, `src/configurator/` for runtime configuration patches, `src/nodes/` for graph nodes, `src/tools/` for search/RAG/evidence tools, and `src/adapters/`/`src/ports/` for persistence. `src/workspace_state.py`, `src/model_selection.py`, and `src/workspace_prompts.py` are central to the self-converging workspace flow. Runtime data such as `data/`, `projects/`, `workspace.json`, `experience.json`, and `final_plan.md` is local/generated and normally not committed.
+Core package code lives in `src/`: `src/agents/` for agent stages, `src/configurator/` for runtime configuration patches, `src/nodes/` for graph nodes, `src/orchestration/` for stage registration/runners, `src/tools/` for search/RAG/evidence tools, and `src/adapters`/`src/ports` for persistence. `src/workspace/`, `src/model_selection.py`, and `src/orchestration/registry.py` are central to the self-converging workspace flow. Long-form audit/design notes live in `docs/`, and maintenance helpers live in `scripts/`.
+
+Tests live in `tests/`. Keep script-style smoke and integration checks there instead of adding more `test_*.py` files at the repository root. Runtime data such as `data/`, `projects/`, `workspace.json`, `experience.json`, and `final_plan.md` is local/generated and normally not committed.
 
 ## Build, Test, and Development Commands
 
@@ -24,14 +26,6 @@ Configure and run the pipeline:
 .\.venv\Scripts\python.exe main.py --resume
 ```
 
-Run the API locally:
-
-```powershell
-.\.venv\Scripts\python.exe server.py
-```
-
-The API exposes FastAPI docs at `http://localhost:8000/docs`.
-
 ## Coding Style & Naming Conventions
 
 Use Python 3 style with 4-space indentation, type hints where they clarify contracts, and Pydantic models for structured data. Keep modules scoped by responsibility: agents in `src/agents/`, orchestration in `src/graph.py`, adapters in `src/adapters/`, and shared helpers in `src/utils.py`. Use `snake_case` for functions, variables, modules, and CLI options; use `PascalCase` for classes and Pydantic models.
@@ -40,15 +34,15 @@ Configuration belongs in `.env`, `providers.json`, `prompts.yaml`, or `project.y
 
 ## Testing Guidelines
 
-There is no dedicated pytest configuration in this snapshot. Existing checks are script-based: `test_fallback.py`, `test_search.py`, and `run_test.bat`. Before submitting changes, run relevant checks plus the smoke test:
+There is no dedicated pytest configuration in this snapshot. Existing checks are script-based and live under `tests/`. Before submitting changes, run relevant checks plus the smoke test:
 
 ```powershell
-.\.venv\Scripts\python.exe test_workspace_graph.py
-.\.venv\Scripts\python.exe test_search.py
-.\.venv\Scripts\python.exe test_fallback.py
+.\.venv\Scripts\python.exe tests\test_workspace_graph.py
+.\.venv\Scripts\python.exe tests\test_search.py
+.\.venv\Scripts\python.exe tests\test_fallback.py
 ```
 
-Name new lightweight tests `test_<behavior>.py` at the repository root unless a richer test structure is introduced. Avoid live network calls except for explicit provider/search integration tests; `test_search.py` requires configured search adapters.
+Name new lightweight tests `test_<behavior>.py` under `tests/`. Avoid live network calls except for explicit provider/search integration tests; `tests/test_search.py` requires configured search adapters.
 
 ## Commit & Pull Request Guidelines
 

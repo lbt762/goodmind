@@ -9,6 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from src.agents.providers import get_registry
+from src.cot import ainvoke_with_private_cot
 from src.nodes.coverage_audit import _sample_citation_contexts
 from src.project import get_prompt, get_role_config
 from src.utils import ainvoke_with_stage_fallbacks, build_messages, format_evidence_table
@@ -96,7 +97,7 @@ async def self_refine_node(
         "low_relevance_citations": nli_feedback or "None detected.",
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "self_refine", variables)
     else:
         prompt = get_prompt("self_refine").format_map(variables)
@@ -106,8 +107,22 @@ async def self_refine_node(
 
     async def _invoke_with_retry():
         return await ainvoke_with_stage_fallbacks(
-            primary=lambda: llm.ainvoke(messages),
-            fallback_factory=lambda fb_llm: fb_llm.ainvoke(messages),
+            primary=lambda: ainvoke_with_private_cot(
+                llm,
+                messages,
+                stage="self_refine",
+                agent="self_refine",
+                config=config,
+                output_contract="revised draft text only",
+            ),
+            fallback_factory=lambda fb_llm: ainvoke_with_private_cot(
+                fb_llm,
+                messages,
+                stage="self_refine",
+                agent="self_refine",
+                config=config,
+                output_contract="revised draft text only",
+            ),
             registry=registry,
             stage="self_refine",
             provider=provider,

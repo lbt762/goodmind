@@ -5,7 +5,7 @@ import httpx
 
 from src.config import URL_CHECK_PROBE_MULTIPLIER, URL_CHECK_TIMEOUT_SECONDS
 from src.search.adapters import SearchAdapter, build_search_adapters
-from src.utils import clean_text, query_tokens, rrf_fusion
+from src.utils import clean_text, json_safe, query_tokens, rrf_fusion
 
 _SEARCH_ADAPTERS: list[SearchAdapter] | None = None
 
@@ -61,7 +61,7 @@ def merge_search_results(
             ranked_lists.append(cleaned)
     if not ranked_lists:
         return []
-    return rrf_fusion(ranked_lists, key="url")
+    return json_safe(rrf_fusion(ranked_lists, key="url"))
 
 
 def score_candidate(query: str, source: dict[str, Any], qtok: list[str] | None = None) -> float:

@@ -7,11 +7,13 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 
+from src.attribution import build_attribution_audit, compact_attribution_audit, preferred_action
 from src.context import ContextPacketBuilder
+from src.cot import ainvoke_with_private_cot
 from src.error_handling import safe_json_loads
 from src.utils import build_messages, extract_json_from_response, extract_text_from_response
-from src.workspace_runtime import compute_quality, legacy_state
-from src.workspace_state import ControllerAction, ControllerDecision, WorkspaceState
+from src.workspace.runtime import compute_quality, node_input_state
+from src.workspace.state import ControllerAction, ControllerDecision, WorkspaceState
 
 
 _VALID_ACTIONS: set[str] = {
@@ -37,9 +39,8 @@ async def controller_node(
 ) -> dict[str, Any]:
     """Pick the next expert action from shared workspace state."""
     logger = config["configurable"].get("logger")
-    legacy = legacy_state(state)
     quality = compute_quality(
-        legacy,
+        state,
         state.get("quality", {}),
         issues=state.get("issues", {}),
         sections=state.get("sections", {}),
@@ -47,10 +48,14 @@ async def controller_node(
     )
     control = dict(state.get("control", {}))
     run = dict(state.get("run", {}))
+    attribution_audit = build_attribution_audit(state, quality)
 
     forced = _forced_decision(state, quality)
-    decision = forced or await _llm_decision(state, quality, config)
-    decision = _normalize_decision(decision, fallback=_fallback_decision(state, quality))
+    decision = forced or await _llm_decision(state, quality, config, attribution_audit)
+    decision = _normalize_decision(
+        decision,
+        fallback=_fallback_decision(state, quality, attribution_audit),
+    )
 
     action = decision["action"]
     control["next_action"] = action
@@ -61,6 +66,7 @@ async def controller_node(
         "action": action,
         "rationale": decision.get("rationale", ""),
         "quality": quality,
+        "attribution": compact_attribution_audit(attribution_audit),
     }]
 
     if action in ("stop", "fail"):
@@ -76,9 +82,16 @@ async def controller_node(
             action=action,
             rationale=decision.get("rationale", ""),
             stop_reason=decision.get("stop_reason", ""),
+            attribution=compact_attribution_audit(attribution_audit),
         )
         if hasattr(logger, "save_decision"):
             logger.save_decision(decision)
+        if hasattr(logger, "save_attribution_audit") and attribution_audit.get("item_count"):
+            logger.save_attribution_audit({
+                "stage": "controller",
+                "workspace_version": attribution_audit.get("workspace_version", 0),
+                "audit": attribution_audit,
+            })
 
     update = {
         "run": run,
@@ -89,6 +102,7 @@ async def controller_node(
             "iteration": run.get("iteration", 0),
             "content": decision.get("rationale", ""),
             "decision": decision,
+            "attribution": compact_attribution_audit(attribution_audit),
         }],
     }
     try:
@@ -135,16 +149,35 @@ def _forced_decision(
                 ),
                 "stop_reason": "",
             }
-        if (
-            control.get("last_action") in {"draft", "review", "verify_draft"}
-            and _ready_to_finalize(state, quality)
-        ):
+        if _needs_terminal_source_verification(state, quality):
+            return {
+                "action": "verify_sources",
+                "rationale": (
+                    "Maximum iterations reached after the draft, verification, "
+                    "and review steps completed, but source reachability and "
+                    "tier metadata have not been checked. Running one bounded "
+                    "source verification pass before terminal routing."
+                ),
+                "stop_reason": "",
+            }
+        if _can_run_terminal_finalize_after_budget(state, quality):
             return {
                 "action": "finalize",
                 "rationale": (
-                    "Maximum iterations reached immediately after a revision; "
-                    "allowing one terminal finalize pass before deciding whether "
+                    "Maximum iterations reached after the workspace completed "
+                    "the required draft, verification, review, and source "
+                    "checks. Running one terminal finalize pass before deciding whether "
                     "the workspace converged."
+                ),
+                "stop_reason": "",
+            }
+        if _can_repair_short_final_plan_after_budget(state, quality):
+            return {
+                "action": "finalize",
+                "rationale": (
+                    "Maximum iterations reached after a final plan was produced, "
+                    "but the only active blocker is a short final-plan section. "
+                    "Running one finalizer repair pass before terminal routing."
                 ),
                 "stop_reason": "",
             }
@@ -178,6 +211,72 @@ def _forced_decision(
     return None
 
 
+def _can_run_terminal_finalize_after_budget(
+    state: WorkspaceState,
+    quality: dict[str, Any],
+) -> bool:
+    control = state.get("control", {})
+    if control.get("last_action") not in {
+        "draft",
+        "review",
+        "verify_draft",
+        "verify_sources",
+        "write_reports",
+    }:
+        return False
+    return _ready_to_finalize(state, quality)
+
+
+def _needs_terminal_source_verification(
+    state: WorkspaceState,
+    quality: dict[str, Any],
+) -> bool:
+    if state.get("control", {}).get("last_action") == "verify_sources":
+        return False
+    if quality.get("total_evidence", 0) < 3:
+        return False
+    if not (
+        quality.get("has_deep_analysis")
+        and quality.get("has_draft")
+        and quality.get("verification_complete")
+        and not quality.get("verification_stale")
+    ):
+        return False
+    flat = node_input_state(state)
+    return (
+        len(flat.get("reviews", []) or []) >= _min_review_count(flat)
+        and not _evidence_has_verification(flat)
+    )
+
+
+def _can_repair_short_final_plan_after_budget(
+    state: WorkspaceState,
+    quality: dict[str, Any],
+) -> bool:
+    if not quality.get("has_final_plan"):
+        return False
+    blockers = set(quality.get("blockers") or [])
+    if blockers != {"short_final_plan_sections"}:
+        return False
+    short_count = int(
+        (quality.get("final_plan_section_quality") or {}).get("short_section_count", 0)
+        or 0
+    )
+    if short_count <= 0:
+        return False
+    control = state.get("control", {}) or {}
+    if control.get("last_action") != "finalize":
+        return False
+    history = control.get("decision_history", []) or []
+    recent_repairs = [
+        item for item in history[-3:]
+        if isinstance(item, dict)
+        and item.get("action") == "finalize"
+        and "short final-plan section" in str(item.get("rationale") or "")
+    ]
+    return not recent_repairs
+
+
 def _verification_budget_exhausted(
     quality: dict[str, Any],
     budget: dict[str, Any],
@@ -206,11 +305,11 @@ def _ready_to_finalize(
     state: WorkspaceState,
     quality: dict[str, Any],
 ) -> bool:
-    legacy = legacy_state(state)
-    min_reviews = _min_review_count(legacy)
+    flat = node_input_state(state)
+    min_reviews = _min_review_count(flat)
     return (
         quality.get("total_evidence", 0) >= 3
-        and _evidence_has_verification(legacy)
+        and _evidence_has_verification(flat)
         and not quality.get("missing_perspectives")
         and not quality.get("thin_reports")
         and quality.get("has_deep_analysis")
@@ -226,6 +325,7 @@ async def _llm_decision(
     state: WorkspaceState,
     quality: dict[str, Any],
     config: RunnableConfig,
+    attribution_audit: dict[str, Any] | None = None,
 ) -> ControllerDecision:
     """Ask the controller LLM to choose among allowed actions.
 
@@ -243,35 +343,45 @@ async def _llm_decision(
             "stop_reason": "completed" if action == "stop" else "",
         }
     packet = ContextPacketBuilder(state).build("controller")
-    prompt = _controller_prompt(packet, allowed, quality)
+    attribution_audit = attribution_audit or build_attribution_audit(state, quality)
+    prompt = _controller_prompt(packet, allowed, quality, attribution_audit)
     try:
         from src.model_selection import append_selection_to_config, select_llm_for_stage
         selection = select_llm_for_stage(state, "controller", config)
         llm = selection["llm"]
         append_selection_to_config(config, selection)
     except Exception:
-        return _fallback_decision(state, quality)
+        return _fallback_decision(state, quality, attribution_audit)
 
     try:
         messages = build_messages(
             "You are the GoodMind supervisor. Return only valid JSON.",
             prompt,
         )
-        resp = await llm.ainvoke(messages)
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage="controller",
+            agent="controller",
+            config=config,
+            output_contract="valid JSON controller decision using only allowed actions",
+        )
         raw = extract_text_from_response(resp.content)
         data = safe_json_loads(extract_json_from_response(raw), "controller")
         if data.get("action") not in allowed:
-            data["action"] = _fallback_decision(state, quality)["action"]
+            data["action"] = _fallback_decision(state, quality, attribution_audit)["action"]
         return data
     except Exception:
-        return _fallback_decision(state, quality)
+        return _fallback_decision(state, quality, attribution_audit)
 
 
 def _controller_prompt(
     packet: dict[str, Any],
     allowed: list[ControllerAction],
     quality: dict[str, Any],
+    attribution_audit: dict[str, Any] | None = None,
 ) -> str:
+    attribution_audit = attribution_audit or {}
     return (
         "Choose the next action for a self-converging research workspace.\n"
         f"Allowed actions: {', '.join(allowed)}\n\n"
@@ -279,6 +389,8 @@ def _controller_prompt(
         f"{json.dumps(quality, ensure_ascii=False, indent=2)}\n\n"
         "Workspace context packet:\n"
         f"{json.dumps(packet, ensure_ascii=False, indent=2)}\n\n"
+        "Actor-observer attribution audit:\n"
+        f"{json.dumps(compact_attribution_audit(attribution_audit), ensure_ascii=False, indent=2)}\n\n"
         "Return JSON with this shape:\n"
         '{"action": "...", "targets": [], "rationale": "...", '
         '"expected_output": "...", "stop_reason": ""}\n'
@@ -291,7 +403,7 @@ def _allowed_actions(
     state: WorkspaceState,
     quality: dict[str, Any],
 ) -> list[ControllerAction]:
-    legacy = legacy_state(state)
+    flat = node_input_state(state)
     actions: list[ControllerAction] = []
 
     coverage_threshold = float(state.get("control", {}).get("coverage_threshold", 70.0))
@@ -306,24 +418,29 @@ def _allowed_actions(
         "verification_unsupported_claim",
         "verification_unverified_claim",
     })
-    min_reviews = _min_review_count(legacy)
+    attribution_audit = build_attribution_audit(state, quality)
+    attribution_actions = [
+        action for action in attribution_audit.get("recommended_actions", []) or []
+        if action in _VALID_ACTIONS
+    ]
+    min_reviews = _min_review_count(flat)
     if (
         quality.get("has_final_plan")
         and quality.get("coverage_pct", 0.0) >= coverage_threshold
         and not quality.get("blockers")
     ):
         return ["stop"]
-    if not legacy.get("perspectives"):
+    if not flat.get("perspectives"):
         return ["plan_research"]
-    if not legacy.get("queries"):
+    if not flat.get("queries"):
         return ["generate_queries"]
     if quality.get("total_evidence", 0) < 3:
         if _should_revise_configuration(state, "evidence"):
             return ["revise_configuration", "search"]
         return ["search"]
-    if not _evidence_has_verification(legacy):
+    if not _evidence_has_verification(flat):
         actions.append("verify_sources")
-    if quality.get("missing_perspectives") or not legacy.get("reports"):
+    if quality.get("missing_perspectives") or not flat.get("reports"):
         actions.append("write_reports")
     if quality.get("thin_reports"):
         if _should_revise_configuration(state, "thin_reports"):
@@ -352,6 +469,17 @@ def _allowed_actions(
     ):
         if quality.get("open_blocker_count", 0):
             actions.append("draft")
+
+    for action in attribution_actions:
+        if action == "search" and quality.get("has_draft"):
+            actions.append("search")
+        elif action == "revise_configuration" and _should_revise_configuration(state, "attribution"):
+            actions.append("revise_configuration")
+        elif action == "draft":
+            if quality.get("open_blocker_count", 0):
+                actions.append("draft")
+        elif action in {"review", "verify_draft", "write_reports"}:
+            actions.append(action)
 
     if (
         quality.get("has_draft")
@@ -385,16 +513,31 @@ def _allowed_actions(
 def _fallback_decision(
     state: WorkspaceState,
     quality: dict[str, Any],
+    attribution_audit: dict[str, Any] | None = None,
 ) -> ControllerDecision:
     allowed = _allowed_actions(state, quality)
-    action = allowed[0] if allowed else "fail"
+    attribution_audit = attribution_audit or build_attribution_audit(state, quality)
+    action = preferred_action(attribution_audit, list(allowed)) or (allowed[0] if allowed else "fail")
     return {
         "action": action,
         "targets": [],
-        "rationale": f"Deterministic controller selected {action} from workspace quality.",
+        "rationale": _fallback_rationale(action, attribution_audit),
         "expected_output": "",
         "stop_reason": "completed" if action == "stop" else "",
     }
+
+
+def _fallback_rationale(action: str, attribution_audit: dict[str, Any]) -> str:
+    for item in attribution_audit.get("items", []) or []:
+        if not isinstance(item, dict):
+            continue
+        synthesis = item.get("synthesis") if isinstance(item.get("synthesis"), dict) else {}
+        if synthesis.get("recommended_action") == action:
+            return (
+                f"Deterministic controller selected {action} from attribution "
+                f"audit: {synthesis.get('public_rationale', '')}"
+            ).strip()
+    return f"Deterministic controller selected {action} from workspace quality."
 
 
 def _should_revise_configuration(state: WorkspaceState, reason: str) -> bool:
@@ -428,16 +571,16 @@ def _normalize_decision(
     }  # type: ignore[return-value]
 
 
-def _evidence_has_verification(legacy: dict[str, Any]) -> bool:
-    table = legacy.get("evidence_table", []) or []
+def _evidence_has_verification(flat: dict[str, Any]) -> bool:
+    table = flat.get("evidence_table", []) or []
     return bool(table) and any(
         "url_verified" in item or "source_tier" in item for item in table
         if isinstance(item, dict)
     )
 
 
-def _min_review_count(legacy: dict[str, Any]) -> int:
-    return max(2, len(legacy.get("review_angles", []) or []))
+def _min_review_count(flat: dict[str, Any]) -> int:
+    return max(2, len(flat.get("review_angles", []) or []))
 
 
 def _verification_stale_or_incomplete(quality: dict[str, Any]) -> bool:
@@ -451,14 +594,14 @@ def _needs_review_for_verification_blockers(
     state: WorkspaceState,
     quality: dict[str, Any],
 ) -> bool:
-    legacy = legacy_state(state)
+    flat = node_input_state(state)
     return (
         bool(quality.get("verification_complete"))
         and _has_open_issue_type(state, {
             "verification_unsupported_claim",
             "verification_unverified_claim",
         })
-        and int(quality.get("review_count", 0) or 0) < _min_review_count(legacy)
+        and int(quality.get("review_count", 0) or 0) < _min_review_count(flat)
     )
 
 

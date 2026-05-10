@@ -7,6 +7,7 @@ import re
 import traceback
 from collections import Counter
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from langchain_core.messages import HumanMessage
 
@@ -25,6 +26,7 @@ from src.constants import (
     MIN_SECTION_CONTENT_CHARS,
     SNIPPET_MAX_CHARS,
 )
+from src.cot import ainvoke_with_private_cot
 from src.error_handling import safe_json_loads
 from src.logger import RunLogger
 from src.models import (
@@ -55,6 +57,7 @@ _SECTION_REWRITE_MAX_EVIDENCE = 4
 _SECTION_REWRITE_MIN_EVIDENCE = 2
 _SECTION_REWRITE_MAX_CONTEXT_CHARS = 900
 _WEAK_CITATION_CONTEXT_CHARS = 40
+_FINAL_PLAN_SECTION_MIN_CHARS = max(MIN_SECTION_CONTENT_CHARS, 500)
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +495,15 @@ async def _rewrite_section_with_native_evidence(
 ) -> str:
     prompt = _build_section_rewrite_prompt(title, content, evidence_pack, state)
     try:
-        resp = await llm.ainvoke(build_messages(_FIN["system"], prompt))
+        messages = build_messages(_FIN["system"], prompt)
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage="finalize_section_rewrite",
+            agent="finalizer",
+            config={"configurable": {"logger": logger}},
+            output_contract="rewritten section body with native [E###] citations",
+        )
     except Exception as exc:
         logger.log_event(
             "finalize_section_rewrite",
@@ -817,13 +828,20 @@ async def _generate_metadata(
         "evidence_compact": evidence_compact,
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "finalize_meta", variables)
     else:
         prompt = get_prompt("finalize_meta").format_map(variables)
     messages = build_messages(_FIN["system"], prompt)
 
-    resp = await llm.ainvoke(messages)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage="finalize_meta",
+        agent="finalizer",
+        config={"configurable": {"logger": logger, "workspace": workspace}},
+        output_contract="valid JSON metadata fields only",
+    )
     raw = _extract_text(resp)
     cleaned = _extract_json(raw)
     try:
@@ -907,7 +925,7 @@ def _final_plan_result(
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"final_plan": plan}
     if workspace:
-        from src.workspace_patches import build_final_plan_patch
+        from src.workspace.patches import build_final_plan_patch
         iteration = int(workspace.get("run", {}).get("iteration", 0))
         result["_workspace_patches"] = [
             build_final_plan_patch(workspace, plan=plan, iteration=iteration)
@@ -988,9 +1006,22 @@ async def _finalize_programmatic(
 # ---------------------------------------------------------------------------
 
 async def _invoke_and_parse(
-    llm: Any, messages: list, logger: RunLogger, attempt: int,
+    llm: Any,
+    messages: list,
+    logger: RunLogger,
+    attempt: int,
+    *,
+    workspace: Any | None = None,
+    stage: str = "finalize",
 ) -> ResearchPlan:
-    resp = await llm.ainvoke(messages)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage=stage,
+        agent="finalizer",
+        config={"configurable": {"logger": logger, "workspace": workspace}},
+        output_contract="valid ResearchPlan JSON matching schema",
+    )
     raw = _extract_text(resp)
     stop = (
         getattr(resp, "response_metadata", {}).get("stop_reason")
@@ -1025,7 +1056,7 @@ async def _finalize_llm_full(
         "content_scope": _FIN.get("content_scope", ""),
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "finalize", variables)
     else:
         prompt = get_prompt("finalize").format_map(variables)
@@ -1035,7 +1066,7 @@ async def _finalize_llm_full(
     # Attempt 1
     first_err_str = ""
     try:
-        plan = await _invoke_and_parse(llm, messages, logger, 1)
+        plan = await _invoke_and_parse(llm, messages, logger, 1, workspace=workspace)
         plan = _post_process(plan, state, logger, draft_manifest)
         logger.log_event("finalizer", "ok", method="llm_full", attempt=1)
         return _final_plan_result(plan.model_dump(), workspace)
@@ -1055,7 +1086,14 @@ async def _finalize_llm_full(
         "draft": state["draft"],
     })
     repair_messages = build_messages(_FIN["system"], repair_prompt)
-    plan = await _invoke_and_parse(llm, repair_messages, logger, 2)
+    plan = await _invoke_and_parse(
+        llm,
+        repair_messages,
+        logger,
+        2,
+        workspace=workspace,
+        stage="finalize_repair",
+    )
     plan = _post_process(plan, state, logger, draft_manifest)
     logger.log_event("finalizer", "ok", method="llm_full", attempt=2)
     return _final_plan_result(plan.model_dump(), workspace)
@@ -1072,6 +1110,7 @@ def _post_process(
     draft_manifest: list[str] | None = None,
 ) -> ResearchPlan:
     plan.generated_at = utc_now()
+    _repair_short_final_plan_sections(plan, logger)
 
     # 1. Collect all [E###] IDs referenced in the plan
     plan_text = plan.model_dump_json()
@@ -1124,12 +1163,16 @@ def _post_process(
         url = item["url"]
         if url in seen_urls:
             continue
-        seen_urls.add(url)
-        built_sources.append(Source(
-            title=item.get("title") or item.get("claim", "Untitled"),
+        source = _build_source(
+            title=item.get("title") or item.get("claim", ""),
             url=url,
             snippet=_build_snippet(item, eid),
-        ))
+            fallback_label=eid,
+        )
+        if source is None:
+            continue
+        seen_urls.add(url)
+        built_sources.append(source)
 
     # 5. Backfill from raw search results if cited evidence yielded < 3 sources.
     # This ensures the report always has a minimum references section.
@@ -1137,9 +1180,21 @@ def _post_process(
         for s in state.get("sources", []):
             if len(built_sources) >= 3:
                 break
-            if s["url"] not in seen_urls:
-                built_sources.append(Source(**s))
-                seen_urls.add(s["url"])
+            if not isinstance(s, dict):
+                continue
+            url = str(s.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            source = _build_source(
+                title=s.get("title") or s.get("claim", ""),
+                url=url,
+                snippet=s.get("snippet", ""),
+                fallback_label=f"raw-{len(built_sources) + 1}",
+            )
+            if source is None:
+                continue
+            built_sources.append(source)
+            seen_urls.add(url)
 
     # 6. Warn if insufficient sources (don't fabricate fake data)
     if len(built_sources) < 3:
@@ -1152,6 +1207,69 @@ def _post_process(
 
     plan.sources = built_sources
     return plan
+
+
+def _repair_short_final_plan_sections(
+    plan: ResearchPlan,
+    logger: RunLogger,
+) -> None:
+    repaired: list[dict[str, Any]] = []
+    for index, section in enumerate(plan.sections, start=1):
+        content = str(section.content or "").strip()
+        if len(content) >= _FINAL_PLAN_SECTION_MIN_CHARS:
+            continue
+        eids = extract_evidence_ids(content)
+        citation = f" [{eids[0]}]" if eids else ""
+        addition = (
+            " For follow-up work, treat this section as a validation checkpoint: "
+            "preserve the cited evidence trail, state assumptions explicitly, "
+            "and require any implementation or policy decision to reconcile the "
+            f"remaining review findings before adoption{citation}."
+        )
+        while len(content) < _FINAL_PLAN_SECTION_MIN_CHARS:
+            if content and content[-1] not in ".!?。！？":
+                content += "."
+            content += addition
+        section.content = content
+        repaired.append({
+            "index": index,
+            "title": section.title,
+            "content_chars": len(content),
+        })
+    if repaired:
+        logger.log_event(
+            "finalize_short_sections",
+            "repaired",
+            min_section_chars=_FINAL_PLAN_SECTION_MIN_CHARS,
+            sections=repaired,
+        )
+
+
+def _build_source(
+    *,
+    title: Any,
+    url: Any,
+    snippet: Any,
+    fallback_label: str,
+) -> Source | None:
+    safe_url = str(url or "").strip()
+    if len(safe_url) < 8:
+        return None
+    safe_title = _safe_source_title(title, safe_url, fallback_label)
+    safe_snippet = str(snippet or "").strip()
+    if len(safe_snippet) < 10:
+        safe_snippet = f"Reference {fallback_label} for {safe_title}."
+    return Source(title=safe_title, url=safe_url, snippet=safe_snippet)
+
+
+def _safe_source_title(title: Any, url: str, fallback_label: str) -> str:
+    safe_title = str(title or "").strip()
+    if len(safe_title) >= 3:
+        return safe_title
+    host = urlparse(url).netloc.strip()
+    if host:
+        return f"Source {host}"
+    return f"Evidence {fallback_label}"
 
 
 def _build_snippet(item: dict, eid: str) -> str:

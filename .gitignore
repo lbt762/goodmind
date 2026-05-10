@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+pytest-cache-files-*/
 *.py[cod]
 *.egg-info/
 dist/
@@ -17,6 +18,7 @@ runs/
 final_plan.md
 resume.log
 research/
+.tmp-test-*/
 
 # RAG data
 data/
@@ -45,7 +47,7 @@ skills-lock.json
 
 # Tool configs
 .serena/
-run_test.bat
+/run_test.bat
 
 # LangGraph
 .langgraph_api/

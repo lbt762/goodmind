@@ -1,7 +1,7 @@
 """RunStorePort — abstract interface for run/task persistence.
 
-Replaces the in-memory _tasks dict in server.py and adds durability
-across process restarts. Inject via config or server state.
+Legacy task persistence port retained for older integrations across process
+restarts. CLI runtime primarily uses RunLogger and WorkspaceStore.
 """
 
 from __future__ import annotations

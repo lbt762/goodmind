@@ -15,6 +15,26 @@ logger = logging.getLogger(__name__)
 _reranker = None
 
 
+def normalize_upsert_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return valid upsert items with unique IDs.
+
+    ChromaDB rejects a single upsert request when the request contains duplicate
+    IDs, even though existing stored IDs may be updated. Keep the last item for
+    each ID so upstream batches can safely contain repeated evidence rows.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in items:
+        item_id = str(item.get("id", ""))
+        text = str(item.get("text", ""))
+        if not item_id or not text.strip():
+            continue
+        normalized = dict(item)
+        normalized["id"] = item_id
+        normalized["text"] = text
+        by_id[item_id] = normalized
+    return list(by_id.values())
+
+
 def _get_reranker():
     global _reranker
     if _reranker is None:

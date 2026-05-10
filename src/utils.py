@@ -58,7 +58,9 @@ def json_safe(value: Any) -> Any:
         return value
     if isinstance(value, dict):
         return {str(k): json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
+    if isinstance(value, set):
+        return [json_safe(v) for v in sorted(value, key=lambda item: str(item))]
+    if isinstance(value, (list, tuple)):
         return [json_safe(v) for v in value]
     return str(value)
 
@@ -217,6 +219,17 @@ def query_tokens(text: str) -> list[str]:
 RRF_K = 60
 
 
+def _string_set(value: Any) -> set[str]:
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        return {value}
+    try:
+        return {str(item) for item in value}
+    except TypeError:
+        return {str(value)}
+
+
 def rrf_fusion(
     ranked_lists: list[list[dict[str, Any]]],
     key: str = "url",
@@ -243,12 +256,14 @@ def rrf_fusion(
                     existing["snippet"] = item["snippet"]
                 if len(item.get("title", "")) > len(existing.get("title", "")):
                     existing["title"] = item["title"]
-                provs = existing.get("providers", set())
-                provs |= item.get("providers", set())
+                provs = _string_set(existing.get("providers"))
+                provs.update(_string_set(item.get("providers")))
                 existing["providers"] = provs
     result = []
     for uid, score in sorted(scores.items(), key=lambda x: x[1], reverse=True):
         entry = items[uid]
+        if "providers" in entry:
+            entry["providers"] = sorted(_string_set(entry.get("providers")))
         entry["rrf_score"] = round(score, 6)
         result.append(entry)
     return result

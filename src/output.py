@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from src.graph import PipelineState
 
 from src.agents.providers import get_registry
+from src.cot import ainvoke_with_private_cot
 from src.project import get_prompt, get_role_config
 from langchain_core.runnables import RunnableConfig
 from src.utils import build_messages, clean_text
@@ -95,7 +96,7 @@ async def markdown_node(
             selection = select_llm_for_stage(workspace, "markdown", config)
             llm = selection["llm"]
             append_selection_to_config(config, selection)
-            from src.workspace_prompts import build_workspace_prompt
+            from src.workspace.prompts import build_workspace_prompt
             prompt = build_workspace_prompt(workspace, "markdown", {
                 "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
             })
@@ -104,8 +105,14 @@ async def markdown_node(
             prompt = get_prompt("markdown").format_map({
                 "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
             })
-        resp = await llm.ainvoke(
-            build_messages(_MW["system"], prompt),
+        messages = build_messages(_MW["system"], prompt)
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage="markdown",
+            agent="markdown",
+            config=config,
+            output_contract="final markdown document only",
         )
         md = resp.content
         md = _postprocess_markdown(md)

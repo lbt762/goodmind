@@ -35,7 +35,17 @@ ArtifactStatus = Literal["draft", "active", "superseded", "failed"]
 SectionStatus = Literal["draft", "active", "needs_revision", "accepted"]
 IssueSeverity = Literal["blocker", "warning", "info"]
 IssueStatus = Literal["open", "assigned", "resolved", "waived"]
+WorkspaceSessionStatus = Literal["active", "completed", "failed", "cancelled"]
 PatchOpName = Literal[
+    "create_query",
+    "update_query_status",
+    "replace_evidence_set",
+    "upsert_evidence_source",
+    "upsert_evidence_item",
+    "append_evidence_diagnostic",
+    "update_plan",
+    "update_control",
+    "append_message",
     "create_artifact",
     "create_section",
     "update_artifact",
@@ -61,6 +71,9 @@ class Artifact(TypedDict, total=False):
     metadata: dict[str, Any]
     section_ids: list[str]
     revision: int
+    last_session_id: str
+    last_patch_id: str
+    last_sequence: int
     provenance: dict[str, Any]
 
 
@@ -74,6 +87,9 @@ class Section(TypedDict, total=False):
     evidence_ids: list[str]
     issue_ids: list[str]
     revision: int
+    last_session_id: str
+    last_patch_id: str
+    last_sequence: int
     created_by: str
     iteration: int
     metadata: dict[str, Any]
@@ -88,6 +104,16 @@ class EvidenceLink(TypedDict, total=False):
     confidence: float
     cited_in_body: bool
     created_by: str
+    metadata: dict[str, Any]
+
+
+class Query(TypedDict, total=False):
+    id: str
+    perspective_id: str
+    text: str
+    status: str
+    created_by: str
+    iteration: int
     metadata: dict[str, Any]
 
 
@@ -115,6 +141,11 @@ class PatchOp(TypedDict, total=False):
 class WorkspacePatch(TypedDict, total=False):
     patch_id: str
     author: str
+    session_id: str
+    sequence: int
+    base_version: int
+    lock_scope: str
+    session_update: dict[str, Any]
     base_revisions: dict[str, int]
     ops: list[PatchOp]
     resolves_issue_ids: list[str]
@@ -122,9 +153,34 @@ class WorkspacePatch(TypedDict, total=False):
     rationale: str
 
 
+class WorkspaceSession(TypedDict, total=False):
+    session_id: str
+    run_id: str
+    agent: str
+    stage: str
+    lock_scope: str
+    status: WorkspaceSessionStatus
+    base_version: int
+    last_seen_version: int
+    last_sequence: int
+    task_brief: str
+    working_memory: dict[str, Any]
+    read_count: int
+    write_count: int
+    max_reads: int
+    max_writes: int
+    created_at: str
+    updated_at: str
+    ended_at: str
+
+
 class PatchResult(TypedDict, total=False):
     patch_id: str
     author: str
+    session_id: str
+    sequence: int
+    base_version: int
+    lock_scope: str
     applied_ops: list[dict[str, Any]]
     rejected_ops: list[dict[str, Any]]
     created_issue_ids: list[str]
@@ -185,9 +241,11 @@ class QualitySnapshot(TypedDict, total=False):
 
 
 class WorkspaceState(TypedDict):
+    version: int
     run: dict[str, Any]
     goal: dict[str, Any]
     plan: dict[str, Any]
+    queries: dict[str, Query]
     artifacts: dict[str, Artifact]
     sections: dict[str, Section]
     evidence_links: dict[str, EvidenceLink]
@@ -199,9 +257,6 @@ class WorkspaceState(TypedDict):
     messages: Annotated[list[dict[str, Any]], add]
     work_items: Annotated[list[WorkItem], add]
     patch_history: Annotated[list[PatchResult], add]
-
-    # Legacy payload mirror. Existing expert nodes read/write this shape.
-    legacy: dict[str, Any]
 
 
 def create_initial_workspace(
@@ -259,36 +314,8 @@ def create_initial_workspace(
             "selection_history": [],
         },
     }
-    legacy = {
-        "topic": topic,
-        "constraints": constraints,
-        "direction_context": direction_context,
-        "perspectives": [],
-        "review_angles": [],
-        "interactions": [],
-        "queries": [],
-        "sources": [],
-        "search_diagnostics": [],
-        "reports": [],
-        "augmented_reports": [],
-        "routing_signals": {},
-        "memory_hits": [],
-        "evidence_table": [],
-        "deep_analysis": "",
-        "draft": "",
-        "verification_report": "",
-        "verification_state": {},
-        "reviews": [],
-        "critique_technical": "",
-        "critique_product": "",
-        "reasoning_chain": [],
-        "chain_check_result": {},
-        "_draft_retries": 0,
-        "_draft_feedback": "",
-        "final_plan": None,
-        "final_markdown": "",
-    }
     return {
+        "version": 0,
         "run": {
             "run_id": run_id,
             "iteration": 0,
@@ -304,9 +331,19 @@ def create_initial_workspace(
             "perspectives": [],
             "review_angles": [],
             "interactions": [],
+            "perspective_insights": [],
+            "insight_ledger": [],
+            "interaction_brief": [],
             "open_questions": [],
             "current_strategy": "",
+            "routing_signals": {},
+            "memory_hits": [],
+            "verification_state": {},
+            "chain_check_result": {},
+            "_draft_retries": 0,
+            "_draft_feedback": "",
         },
+        "queries": {},
         "artifacts": {},
         "sections": {},
         "evidence_links": {},
@@ -362,7 +399,6 @@ def create_initial_workspace(
         "messages": [],
         "work_items": [],
         "patch_history": [],
-        "legacy": legacy,
     }
 
 
@@ -388,6 +424,12 @@ def artifact_id(kind: str, name: str, iteration: int) -> str:
     safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in name).strip("-")
     safe = "-".join(part for part in safe.split("-") if part)
     return f"{iteration:03d}-{kind}-{safe or 'item'}"
+
+
+def query_id(perspective_id: str, index: int, iteration: int) -> str:
+    safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in perspective_id).strip("-")
+    safe = "-".join(part for part in safe.split("-") if part)
+    return f"{iteration:03d}-query-{safe or 'perspective'}-{index:03d}"
 
 
 def section_id(artifact_id_value: str, title: str, index: int) -> str:

@@ -18,6 +18,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from src.cot import ainvoke_with_private_cot
 from src.error_handling import safe_json_loads
 from src.utils import (
     ainvoke_with_stage_fallbacks,
@@ -52,8 +53,6 @@ async def verify_node(
 ) -> dict[str, Any]:
     """Verify one bounded draft claim batch against the shared evidence table."""
     from src.agents.providers import get_registry
-    from src.reasoning_chain import ReasoningChain
-
     registry = get_registry()
     workspace = config["configurable"].get("workspace")
     if workspace:
@@ -71,7 +70,6 @@ async def verify_node(
 
     draft = str(state.get("draft") or "")
     evidence_table = state.get("evidence_table", []) or []
-    chain = ReasoningChain.from_list(state.get("reasoning_chain") or [])
     iteration = int((workspace or {}).get("run", {}).get("iteration", 0))
     progress = _get_verification_progress(state)
     draft_fingerprint = _draft_fingerprint(draft)
@@ -86,17 +84,9 @@ async def verify_node(
             complete=True,
             summary=text,
         )
-        chain.add_step(
-            node="verify",
-            action="manifest",
-            input_summary="No draft",
-            output_summary=text,
-            status="warning",
-        )
         return {
             "verification_state": progress,
             "verification_report": text,
-            "reasoning_chain": chain.to_list(),
             "_workspace_patches": workspace_patches,
         }
 
@@ -109,7 +99,7 @@ async def verify_node(
             complete=not claims,
         )
         if workspace:
-            from src.workspace_patches import build_verification_manifest_patch
+            from src.workspace.patches import build_verification_manifest_patch
             workspace_patches.append(build_verification_manifest_patch(
                 workspace,
                 claims=claims,
@@ -117,13 +107,6 @@ async def verify_node(
                 iteration=iteration,
                 batch_size=_BATCH_SIZE,
             ))
-        chain.add_step(
-            node="verify",
-            action="manifest",
-            input_summary="Extract draft claims",
-            output_summary=f"Extracted {len(claims)} claims for batch verification.",
-            status="ok" if claims else "warning",
-        )
 
     pending = _pending_claims(progress)
     if pending:
@@ -142,7 +125,7 @@ async def verify_node(
         progress = _merge_batch_verdicts(progress, verdicts, batch_index=batch_index)
         complete = bool(progress.get("complete"))
         if workspace:
-            from src.workspace_patches import build_verification_batch_patch
+            from src.workspace.patches import build_verification_batch_patch
             workspace_patches.append(build_verification_batch_patch(
                 workspace,
                 verdicts=verdicts,
@@ -150,36 +133,11 @@ async def verify_node(
                 iteration=iteration,
                 complete=complete,
             ))
-        warning_count = sum(
-            1 for verdict in verdicts
-            if verdict.get("verdict") in {"PARTIAL", "UNVERIFIED", "NEEDS_EXTERNAL_CHECK"}
-        )
-        blocker_count = sum(
-            1 for verdict in verdicts
-            if verdict.get("verdict") in {"UNSUPPORTED", "FABRICATED", "UNVERIFIED", "NEEDS_EXTERNAL_CHECK"}
-        )
-        chain.add_step(
-            node="verify",
-            action="batch",
-            input_summary=f"Batch {batch_index} with {len(batch)} claims",
-            output_summary=(
-                f"Verified {len(verdicts)} claims; "
-                f"{blocker_count} blockers, {warning_count} warnings."
-            ),
-            status="warning" if blocker_count or warning_count else "ok",
-            evidence_ids=sorted({
-                eid
-                for verdict in verdicts
-                for eid in verdict.get("evidence_ids", [])
-            }),
-            batch_index=batch_index,
-        )
     elif not progress.get("summary"):
         progress["summary"] = _synthesize_verification_report(progress)
 
     result: dict[str, Any] = {
         "verification_state": progress,
-        "reasoning_chain": chain.to_list(),
         "_workspace_patches": workspace_patches,
     }
     if progress.get("complete"):
@@ -326,7 +284,15 @@ async def _invoke_batch_llm(
         "You are a strict evidence verifier. Return only valid JSON.",
         prompt,
     )
-    resp = await llm.ainvoke(messages, config=config)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage="verify",
+        agent="verify",
+        config=config,
+        output_contract="valid JSON verdicts, exactly one verdict per claim_id",
+        final_invoke=lambda: llm.ainvoke(messages, config=config),
+    )
     raw = extract_text_from_response(resp.content)
     data = safe_json_loads(extract_json_from_response(raw), "verification_batch")
     verdicts = data.get("verdicts", [])

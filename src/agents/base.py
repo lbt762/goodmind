@@ -12,38 +12,19 @@ This module encodes the pattern once via make_simple_node().
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
 from langchain_core.runnables import RunnableConfig
 
-if TYPE_CHECKING:
-    from src.reasoning_chain import ReasoningChain
-
+from src.cot import ainvoke_with_private_cot
 from src.project import get_prompt, get_role_config
 from src.roles import get_llm
 from src.utils import (
     build_messages,
-    count_words,
-    extract_evidence_ids,
     extract_text_from_response,
 )
 
 StateMapper = Callable[[Any], dict[str, str]]
-
-
-def _invoke_with_chain(
-    chain: "ReasoningChain | None",
-    node_name: str,
-    text: str,
-) -> None:
-    if chain is None:
-        return
-    eids = extract_evidence_ids(text)
-    chain.add_step(
-        node_name, "synthesize", "LLM response",
-        f"{count_words(text)} words, {len(eids)} citations",
-        evidence_ids=eids,
-    )
 
 
 def make_simple_node(
@@ -69,22 +50,17 @@ def make_simple_node(
         prompt_text = get_prompt(prompt_name).format_map(variables)
         messages = build_messages(cfg["system"], prompt_text)
 
-        chain = None
-        if track_chain:
-            from src.reasoning_chain import ReasoningChain
-            chain_data = state.get("reasoning_chain") or []
-            chain = ReasoningChain.from_list(chain_data)
-            chain.add_step(role, "query", output_key, f"Generating {output_key}")
-
-        resp = await llm.ainvoke(messages)
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage=role,
+            agent=role,
+            config=config,
+            output_contract=f"produce {output_key}",
+        )
         text = extract_text_from_response(resp.content) if extract_text else resp.content
 
-        if chain:
-            _invoke_with_chain(chain, role, text)
-
         result: dict[str, Any] = {output_key: text}
-        if chain:
-            result["reasoning_chain"] = chain.to_list()
         return result
 
     _node.__name__ = f"{role}_node"

@@ -364,9 +364,11 @@ async def url_verify_node(
             },
         })
     if rag_items:
+        from src.adapters.base import normalize_upsert_items
         from src.rag_enhance import summarize_rag_items
+        rag_items = normalize_upsert_items(rag_items)
         rag_items = await summarize_rag_items(rag_items)
         await memory.upsert(rag_items)
         logger.log_event("rag_upsert", "ok", count=len(rag_items))
 
-    return {"evidence_table": verified_table}
+    return {"sources": verified_table, "evidence_table": verified_table}

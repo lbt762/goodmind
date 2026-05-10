@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 
 from src.agents.providers import get_registry
+from src.cot import ainvoke_with_private_cot
 from src.error_handling import safe_json_loads
 from src.project import get_prompt
 from src.utils import build_messages, extract_json_from_response, extract_text_from_response
@@ -184,7 +185,7 @@ async def meta_planner_node(
         "min_review_angles": planning_policy["min_review_angles"],
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "meta_planner", variables)
     else:
         prompt = get_prompt("meta_planner").format_map(variables)
@@ -196,7 +197,14 @@ async def meta_planner_node(
     )
     messages = build_messages(system, prompt)
 
-    resp = await llm.ainvoke(messages)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage="meta_planner",
+        agent="meta_planner",
+        config=config,
+        output_contract="valid JSON with perspectives, review_angles, and optional interactions",
+    )
     raw = extract_text_from_response(resp.content)
     cleaned = extract_json_from_response(raw)
     result = safe_json_loads(cleaned, "meta_planner")

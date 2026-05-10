@@ -1,11 +1,12 @@
-"""Helpers that turn agent outputs into WorkspacePatch objects."""
+﻿"""Helpers that turn agent outputs into WorkspacePatch objects."""
 
 from __future__ import annotations
 
 import re
 from typing import Any
 
-from src.workspace_state import (
+from src.evidence_highlight import scrub_highlight_tags
+from src.workspace.state import (
     WorkspacePatch,
     artifact_id,
     evidence_link_id,
@@ -23,6 +24,7 @@ def build_review_patch(
     text: str,
     iteration: int,
 ) -> WorkspacePatch:
+    text, _warnings = scrub_highlight_tags(str(text or ""))
     aid = artifact_id("review", angle, iteration)
     sid = section_id(aid, angle, 1)
     eids = extract_evidence_ids(text)
@@ -67,6 +69,7 @@ def build_review_patch(
     return {
         "patch_id": f"patch-review-{aid}",
         "author": f"review:{angle}",
+        "lock_scope": f"review:{_scope_slug(angle)}",
         "base_revisions": {},
         "ops": [
             {
@@ -109,6 +112,7 @@ def build_verification_patch(
     iteration: int,
     metadata: dict[str, Any] | None = None,
 ) -> WorkspacePatch:
+    text, _warnings = scrub_highlight_tags(str(text or ""))
     aid = artifact_id("verification", "verification_report", iteration)
     sid = section_id(aid, "verification_report", 1)
     eids = extract_evidence_ids(text)
@@ -163,6 +167,7 @@ def build_verification_patch(
     return {
         "patch_id": f"patch-verify-{aid}",
         "author": "verify",
+        "lock_scope": "verification:draft",
         "base_revisions": {},
         "ops": ops,
         "rationale": "Record verification report and any verification issues.",
@@ -177,6 +182,7 @@ def build_verification_manifest_patch(
     iteration: int,
     batch_size: int,
 ) -> WorkspacePatch:
+    claims, _warnings = scrub_highlight_tags(claims)
     aid = artifact_id("verification", "manifest", iteration)
     sid = section_id(aid, "verification_manifest", 1)
     claim_count = len(claims)
@@ -190,6 +196,7 @@ def build_verification_manifest_patch(
     return {
         "patch_id": f"patch-verify-manifest-{aid}",
         "author": "verify",
+        "lock_scope": f"verification:{draft_fingerprint}",
         "base_revisions": {},
         "ops": [
             {
@@ -237,6 +244,7 @@ def build_verification_batch_patch(
     iteration: int,
     complete: bool,
 ) -> WorkspacePatch:
+    verdicts, _warnings = scrub_highlight_tags(verdicts)
     aid = artifact_id("verification", f"batch-{batch_index:03d}", iteration)
     sid = section_id(aid, f"verification_batch_{batch_index:03d}", 1)
     content = _format_verification_batch(verdicts, complete=complete)
@@ -338,6 +346,7 @@ def build_verification_batch_patch(
     return {
         "patch_id": f"patch-verify-batch-{aid}",
         "author": "verify",
+        "lock_scope": "verification:draft",
         "base_revisions": {},
         "ops": ops,
         "rationale": "Record one bounded verification batch and its claim issues.",
@@ -350,6 +359,7 @@ def build_final_plan_patch(
     plan: dict[str, Any],
     iteration: int,
 ) -> WorkspacePatch:
+    plan, _warnings = scrub_highlight_tags(plan)
     aid = artifact_id("final-plan", "final_plan", iteration)
     ops: list[dict[str, Any]] = [
         {
@@ -379,7 +389,7 @@ def build_final_plan_patch(
         if not isinstance(raw, dict):
             continue
         title = str(raw.get("title") or f"Section {index}")
-        content = str(raw.get("content") or "")
+        content, _warnings = scrub_highlight_tags(str(raw.get("content") or ""))
         sid = section_id(aid, title, index)
         eids = extract_evidence_ids(_strip_section_evidence_lines(content))
         section_ids.append(sid)
@@ -400,7 +410,7 @@ def build_final_plan_patch(
                 "iteration": iteration,
                 "metadata": {
                     "key_findings": raw.get("key_findings", []),
-                    "legacy_projection": False,
+                    "native_projection": True,
                 },
             },
         })
@@ -452,6 +462,7 @@ def build_final_plan_patch(
     return {
         "patch_id": f"patch-finalize-{aid}",
         "author": "finalize",
+        "lock_scope": "final_plan",
         "base_revisions": {},
         "ops": ops,
         "rationale": "Record final plan as artifact, sections, evidence links, and issues.",
@@ -501,6 +512,7 @@ def _body_section_ops(
     created_by: str,
     iteration: int,
 ) -> list[dict[str, Any]]:
+    content, _warnings = scrub_highlight_tags(str(content or ""))
     ops: list[dict[str, Any]] = [
         {
             "op": "create_section",
@@ -516,7 +528,7 @@ def _body_section_ops(
                 "revision": 0,
                 "created_by": created_by,
                 "iteration": iteration,
-                "metadata": {"legacy_projection": False},
+                "metadata": {"native_projection": True},
             },
         }
     ]
@@ -637,3 +649,9 @@ _SECTION_EVIDENCE_LINE_RE = re.compile(
 
 def _strip_section_evidence_lines(content: str) -> str:
     return _SECTION_EVIDENCE_LINE_RE.sub("", str(content or "")).strip()
+
+
+def _scope_slug(value: str) -> str:
+    safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in str(value or "")).strip("-")
+    return "-".join(part for part in safe.split("-") if part) or "item"
+

@@ -13,7 +13,6 @@ source .venv/Scripts/activate   # Windows Git Bash
 pip install -r requirements.txt
 python main.py                  # Full pipeline
 python main.py --resume [RUN_ID] --from <node>  # Resume from a previous run
-python server.py                # HTTP API mode
 python configure.py             # Interactive research topic setup
 python ingest.py --seed         # Seed RAG knowledge base
 ```
@@ -39,6 +38,8 @@ START → meta_planner (LLM decides N perspectives + M review angles)
 ### Key Design Decisions
 
 - **RunnableConfig injection**: all nodes `(state, config: RunnableConfig)`. Graph built once, reused.
+- **CLI-only runtime**: FastAPI/WebSocket entrypoints were removed; use `main.py` and workspace tools.
+- **Stage registry**: ordinary stages are registered in Python and wrapped by shared workspace runners.
 - **Tag-based model routing**: `providers.json` + `ProviderRegistry.match(needs)`. GPT fallback.
 - **Send fan-out**: query/report/review use LangGraph Send API for per-instance checkpoint + retry.
 - **ReAct agents**: write_report, verify, deep_analysis use `create_react_agent` with shared tools.
@@ -90,7 +91,7 @@ python ingest.py --query "test" --top-k 5  # Test retrieval
 python ingest.py --stats              # Show statistics
 
 # Debugging
-python view_model_logs.py             # View model selection logs
+python scripts/view_model_logs.py     # View model selection logs
 ```
 
 Run logs are stored in `runs/run-<timestamp>/` (or `projects/<name>/runs/` for multi-project setups).
@@ -112,4 +113,3 @@ Run logs are stored in `runs/run-<timestamp>/` (or `projects/<name>/runs/` for m
 2. **Generic terminology** — don't hardcode section names; use "each output section"
 3. **Behavior, not metrics** — "cite unique evidence per section" not "Jaccard > 0.3"
 4. **Achievable constraints** — rules the LLM can follow, not metrics it can't compute
-

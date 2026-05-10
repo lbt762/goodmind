@@ -1,5 +1,9 @@
 """Download embedding models to local cache."""
+
+from __future__ import annotations
+
 import logging
+
 from sentence_transformers import SentenceTransformer
 
 logging.basicConfig(level=logging.INFO)
@@ -11,9 +15,9 @@ MODELS = [
 ]
 
 for model_name in MODELS:
-    logger.info(f"Downloading {model_name}...")
+    logger.info("Downloading %s...", model_name)
     try:
-        model = SentenceTransformer(model_name)
-        logger.info(f"✓ {model_name} cached successfully")
-    except Exception as e:
-        logger.error(f"✗ Failed to download {model_name}: {e}")
+        SentenceTransformer(model_name)
+        logger.info("[OK] %s cached successfully", model_name)
+    except Exception as exc:
+        logger.error("[FAIL] Failed to download %s: %s", model_name, exc)

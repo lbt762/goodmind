@@ -10,7 +10,7 @@ import json
 import logging
 from typing import Any
 
-from src.adapters.base import BaseMemory
+from src.adapters.base import BaseMemory, normalize_upsert_items
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,7 @@ class PgMemory(BaseMemory):
         self._collection = collection
 
     async def upsert(self, items: list[dict[str, Any]]) -> None:
+        items = normalize_upsert_items(items)
         if not items:
             return
 
@@ -49,10 +50,7 @@ class PgMemory(BaseMemory):
         valid_items = []
 
         for item in items:
-            item_id = str(item.get("id", ""))
-            text = str(item.get("text", ""))
-            if not item_id or not text.strip():
-                continue
+            text = item["text"]
             valid_items.append(item)
             texts_to_embed.append(text)
 

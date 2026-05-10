@@ -12,6 +12,7 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 
+from src.cot import ainvoke_with_private_cot
 from src.agents.providers import get_registry
 from src.memory import memory_query_enhanced
 from src.project import get_prompt, load_project_config
@@ -86,11 +87,19 @@ async def generate_query_node(
         "guidance": perspective.get("query_guidance", _CFG.get("query_guidance", "")),
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "query", variables)
     else:
         prompt = get_prompt("query").format_map(variables)
-    resp = await llm.ainvoke(build_messages(get_prompt("query_system"), prompt))
+    messages = build_messages(get_prompt("query_system"), prompt)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage="generate_query",
+        agent=str(perspective["name"]),
+        config=config,
+        output_contract="exactly 3 query lines; no numbering or explanation",
+    )
     text = _extract_query_lines(resp.content, state["topic"])
 
     return {"queries": [{"perspective": perspective["name"], "text": text}]}
@@ -160,7 +169,7 @@ async def write_report_node(
         "rag_knowledge": rag_text,
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "report_v2", variables)
     else:
         prompt = get_prompt("report_v2").format_map(variables)
@@ -170,7 +179,15 @@ async def write_report_node(
         f"Your expertise: {perspective.get('description', '')}. "
         "Write thorough, evidence-grounded analysis with inline [E###] citations."
     )
-    resp = await llm.ainvoke(build_messages(system, prompt))
+    messages = build_messages(system, prompt)
+    resp = await ainvoke_with_private_cot(
+        llm,
+        messages,
+        stage="write_report",
+        agent=str(perspective["name"]),
+        config=config,
+        output_contract="evidence-grounded report with inline [E###] citations",
+    )
     text = extract_text_from_response(resp.content)
 
     word_count = count_words(text)
@@ -183,4 +200,45 @@ async def write_report_node(
         "word_count": word_count,
         "eid_count": eid_count,
         "is_thin": is_thin,
+        "perspective_insight": _build_perspective_insight(
+            perspective=perspective,
+            text=text,
+            evidence_ids=extract_evidence_ids(text),
+            word_count=word_count,
+            is_thin=is_thin,
+        ),
     }]}
+
+
+def _build_perspective_insight(
+    *,
+    perspective: dict[str, Any],
+    text: str,
+    evidence_ids: list[str],
+    word_count: int,
+    is_thin: bool,
+) -> dict[str, Any]:
+    lines = [
+        line.strip(" -*\t")
+        for line in str(text or "").splitlines()
+        if len(line.strip(" -*\t")) >= 80 and not line.lstrip().startswith("#")
+    ]
+    return {
+        "perspective": perspective.get("name", ""),
+        "focus": perspective.get("focus", ""),
+        "key_findings": lines[:5],
+        "questions_for_other_perspectives": _question_lines(text)[:5],
+        "evidence_ids": evidence_ids[:12],
+        "confidence": "low" if is_thin else "medium",
+        "word_count": word_count,
+        "is_thin": is_thin,
+    }
+
+
+def _question_lines(text: str) -> list[str]:
+    candidates = []
+    for line in str(text or "").splitlines():
+        cleaned = line.strip(" -*\t")
+        if "?" in cleaned and len(cleaned) >= 20:
+            candidates.append(cleaned[:240])
+    return candidates

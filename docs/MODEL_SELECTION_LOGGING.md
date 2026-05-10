@@ -80,7 +80,7 @@
 ### 命令行工具
 
 ```bash
-python view_model_logs.py projects/yf/runs/run-20260327T045115Z-2738f53e
+python scripts/view_model_logs.py projects/yf/runs/run-20260327T045115Z-2738f53e
 ```
 
 **输出示例：**

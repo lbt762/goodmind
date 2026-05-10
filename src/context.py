@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.content_index import compact_content_index
+from src.evidence_highlight import build_evidence_highlights
+
 # Rough token estimation for mixed CJK+English text.
 # CJK ≈ 1-2 chars/token, English ≈ 4 chars/token; 3 is a safe average.
 CHARS_PER_TOKEN = 3
@@ -220,8 +223,12 @@ class ContextPacketBuilder:
         plan = self.workspace.get("plan", {})
         quality = self.workspace.get("quality", {})
         evidence = self.workspace.get("evidence", {})
+        purpose = str(purpose or "agent")
+        highlights = build_evidence_highlights(self.workspace, purpose)
+        _log_evidence_highlights(self.workspace, purpose, highlights)
         return {
             "purpose": purpose,
+            "workspace_version": int(self.workspace.get("version", 0) or 0),
             "goal": {
                 "topic": goal.get("topic", ""),
                 "constraints": goal.get("constraints", ""),
@@ -233,26 +240,31 @@ class ContextPacketBuilder:
                 "open_questions": plan.get("open_questions", []),
                 "current_strategy": plan.get("current_strategy", ""),
             },
+            "insight_ledger": self._insight_ledger(purpose),
+            "interaction_brief": self._interaction_brief(purpose),
             "quality": quality,
             "evidence": {
                 "source_count": len(evidence.get("sources", []) or []),
                 "table": (evidence.get("table", []) or [])[: self.max_evidence_items],
             },
-            "artifacts": self._artifact_summaries(),
+            "artifacts": self._artifact_summaries(purpose),
             "sections": self._section_summaries(),
             "open_issues": self._open_issue_summaries(),
             "evidence_links": self._evidence_link_summaries(),
+            "evidence_highlights": highlights,
             "recent_decisions": (
                 self.workspace.get("control", {}).get("decision_history", [])[-5:]
             ),
         }
 
-    def _artifact_summaries(self) -> list[dict[str, Any]]:
+    def _artifact_summaries(self, purpose: str) -> list[dict[str, Any]]:
         artifacts = self.workspace.get("artifacts", {}) or {}
         packets: list[dict[str, Any]] = []
         total_chars = 0
         for item in artifacts.values():
             if item.get("status") not in (None, "active", "draft"):
+                continue
+            if not self._artifact_allowed_for_purpose(item, purpose):
                 continue
             summary = item.get("summary") or item.get("content", "")[:500]
             total_chars += len(summary)
@@ -270,8 +282,25 @@ class ContextPacketBuilder:
                 "title": item.get("title"),
                 "summary": summary,
                 "evidence_ids": item.get("evidence_ids", []),
+                "content_index": compact_content_index(
+                    (item.get("metadata") or {}).get("content_index"),
+                    max_blocks=4,
+                    max_claims=6,
+                ),
             })
         return packets
+
+    def _artifact_allowed_for_purpose(
+        self,
+        artifact: dict[str, Any],
+        purpose: str,
+    ) -> bool:
+        atype = str(artifact.get("type") or "")
+        if purpose in {"write_report", "report_v2"}:
+            return atype not in {"report"}
+        if purpose in {"draft", "review", "finalize"}:
+            return atype in {"analysis", "draft", "verification", "review", "final_plan", "markdown"}
+        return True
 
     def _section_summaries(self) -> list[dict[str, Any]]:
         sections = self.workspace.get("sections", {}) or {}
@@ -290,6 +319,11 @@ class ContextPacketBuilder:
                 "summary": content[:500],
                 "evidence_ids": item.get("evidence_ids", []),
                 "issue_ids": item.get("issue_ids", []),
+                "content_index": compact_content_index(
+                    (item.get("metadata") or {}).get("content_index"),
+                    max_blocks=6,
+                    max_claims=8,
+                ),
             })
             if len(packets) >= 20:
                 break
@@ -313,6 +347,47 @@ class ContextPacketBuilder:
                 break
         return packets
 
+    def _insight_ledger(self, purpose: str) -> list[dict[str, Any]]:
+        plan = self.workspace.get("plan", {}) or {}
+        packets: list[dict[str, Any]] = []
+        for item in plan.get("insight_ledger", []) or []:
+            if not isinstance(item, dict):
+                continue
+            stages = set(item.get("relevant_stages", []) or [])
+            if stages and purpose not in stages and purpose not in {"agent", "controller"}:
+                continue
+            packets.append({
+                "id": item.get("id", ""),
+                "type": item.get("type", ""),
+                "perspective": item.get("perspective", ""),
+                "summary": item.get("summary", ""),
+                "evidence_ids": item.get("evidence_ids", []),
+                "confidence": item.get("confidence", ""),
+            })
+            if len(packets) >= 30:
+                break
+        return packets
+
+    def _interaction_brief(self, purpose: str) -> list[dict[str, Any]]:
+        if purpose not in {"draft", "review", "finalize", "agent", "controller"}:
+            return []
+        plan = self.workspace.get("plan", {}) or {}
+        packets: list[dict[str, Any]] = []
+        for item in plan.get("interaction_brief", []) or []:
+            if not isinstance(item, dict):
+                continue
+            packets.append({
+                "id": item.get("id", ""),
+                "type": item.get("type", ""),
+                "between": item.get("between", []),
+                "description": item.get("description", ""),
+                "related_insight_ids": item.get("related_insight_ids", []),
+                "draft_instruction": item.get("draft_instruction", ""),
+            })
+            if len(packets) >= 30:
+                break
+        return packets
+
     def _evidence_link_summaries(self) -> list[dict[str, Any]]:
         links = self.workspace.get("evidence_links", {}) or {}
         packets: list[dict[str, Any]] = []
@@ -328,3 +403,24 @@ class ContextPacketBuilder:
             if len(packets) >= 40:
                 break
         return packets
+
+
+def _log_evidence_highlights(
+    workspace: dict[str, Any],
+    purpose: str,
+    highlights: dict[str, Any],
+) -> None:
+    if not highlights.get("selected_blocks"):
+        return
+    logger = get_current_run_logger()
+    if not logger or not hasattr(logger, "save_evidence_highlights"):
+        return
+    try:
+        logger.save_evidence_highlights({
+            "stage": purpose,
+            "workspace_version": int(workspace.get("version", 0) or 0),
+            "budget": highlights.get("budget", {}),
+            "selected_blocks": highlights.get("selected_blocks", []),
+        })
+    except Exception:
+        return

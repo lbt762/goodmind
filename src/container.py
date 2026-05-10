@@ -30,13 +30,15 @@ if TYPE_CHECKING:
     from src.ports.experience import ExperiencePort
     from src.ports.memory import MemoryPort
     from src.ports.run_store import RunStorePort
+    from src.ports.workspace_store import WorkspaceStorePort
 
 
 @dataclass
 class AppContainer:
     memory: "MemoryPort"           # injected into nodes via config["configurable"]
     experience: "ExperiencePort"   # injected into nodes via config["configurable"]
-    run_store: "RunStorePort"      # used by server.py for task persistence
+    run_store: "RunStorePort"      # legacy task persistence; CLI primarily uses RunLogger/workspace_store
+    workspace_store: "WorkspaceStorePort"
     user_id: str
     run_base_dir: Path             # base dir for RunLogger (user-scoped)
 
@@ -54,12 +56,14 @@ def _build_file(user_id: str) -> AppContainer:
     from src.adapters.file.experience import FileExperience
     from src.adapters.file.memory import DualFileMemory
     from src.adapters.file.run_store import FileRunStore
+    from src.adapters.file.workspace_store import SQLiteWorkspaceStore
 
     run_store = FileRunStore(user_id=user_id)
     return AppContainer(
         memory=DualFileMemory(user_id=user_id),
         experience=FileExperience(user_id=user_id),
         run_store=run_store,
+        workspace_store=SQLiteWorkspaceStore(user_id=user_id),
         user_id=user_id,
         run_base_dir=run_store.base_dir,
     )
@@ -71,6 +75,7 @@ def _build_pg(user_id: str) -> AppContainer:
     from src.adapters.pg.experience import PgExperience
     from src.adapters.pg.memory import DualPgMemory
     from src.adapters.pg.run_store import PgRunStore
+    from src.adapters.pg.workspace_store import PgWorkspaceStore
 
     # get_pool() is async; call synchronously here via the running loop.
     # In server context this is called inside an async route, so the loop exists.
@@ -83,6 +88,7 @@ def _build_pg(user_id: str) -> AppContainer:
         memory=DualPgMemory(pool=pool, user_id=user_id),
         experience=PgExperience(pool=pool, user_id=user_id),
         run_store=PgRunStore(pool=pool, user_id=user_id),
+        workspace_store=PgWorkspaceStore(pool=pool, user_id=user_id),
         user_id=user_id,
         run_base_dir=run_base,
     )

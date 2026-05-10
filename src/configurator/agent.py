@@ -14,10 +14,11 @@ from langchain_core.runnables import RunnableConfig
 
 from src.configurator.schema import apply_config_patches
 from src.context import ContextPacketBuilder
+from src.cot import ainvoke_with_private_cot
 from src.error_handling import safe_json_loads
 from src.utils import build_messages, extract_json_from_response, extract_text_from_response
-from src.workspace_runtime import complete_action, legacy_state
-from src.workspace_state import ConfigPatch, WorkspaceState
+from src.workspace.runtime import complete_action, node_input_state
+from src.workspace.state import ConfigPatch, WorkspaceState
 
 
 async def configuration_patch_node(
@@ -72,10 +73,18 @@ async def _propose_patches(
         f"Workspace packet:\n{json.dumps(packet, ensure_ascii=False, indent=2)}"
     )
     try:
-        resp = await llm.ainvoke(build_messages(
+        messages = build_messages(
             "Return only valid JSON configuration patches.",
             prompt,
-        ))
+        )
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage="configuration_patch",
+            agent="configuration_patch",
+            config=config,
+            output_contract="valid JSON with a patches array",
+        )
         raw = extract_text_from_response(resp.content)
         data = safe_json_loads(extract_json_from_response(raw), "configuration_patch")
         patches = data.get("patches", [])
@@ -88,17 +97,17 @@ async def _propose_patches(
 def _should_skip_llm(state: WorkspaceState) -> bool:
     # The initial deterministic patches are good enough when there is no
     # substantive artifact context for an LLM to diagnose.
-    legacy = legacy_state(state)
-    return not any(legacy.get(k) for k in ("reports", "draft", "verification_report"))
+    flat = node_input_state(state)
+    return not any(flat.get(k) for k in ("reports", "draft", "verification_report"))
 
 
 def _fallback_patches(state: WorkspaceState) -> list[ConfigPatch]:
-    legacy = legacy_state(state)
+    flat = node_input_state(state)
     quality = state.get("quality", {})
     patches: list[ConfigPatch] = []
 
     if quality.get("total_evidence", 0) < 3:
-        topic = legacy.get("topic", "")
+        topic = flat.get("topic", "")
         patches.append({
             "reason": "Evidence is below the minimum threshold; broaden and sharpen search guidance.",
             "target": "query_guidance",

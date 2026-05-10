@@ -7,7 +7,7 @@ from typing import Any
 from langchain_core.runnables import RunnableConfig
 
 from src.agents.providers import get_registry
-from src.workspace_state import WorkspaceState
+from src.workspace.state import WorkspaceState
 
 
 def select_model_for_stage(

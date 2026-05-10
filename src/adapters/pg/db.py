@@ -63,6 +63,81 @@ async def init_schema(pool) -> None:
             "ON runs(user_id, created_at DESC)"
         )
         await conn.execute("""
+            CREATE TABLE IF NOT EXISTS workspace_runs (
+                run_id     TEXT PRIMARY KEY,
+                user_id    UUID NOT NULL REFERENCES users(id),
+                version    INTEGER NOT NULL DEFAULT 0,
+                snapshot   JSONB NOT NULL,
+                status     TEXT NOT NULL DEFAULT 'initialized',
+                updated_at TIMESTAMPTZ DEFAULT now(),
+                UNIQUE (run_id, user_id)
+            )
+        """)
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS workspace_runs_user "
+            "ON workspace_runs(user_id, updated_at DESC)"
+        )
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS workspace_events (
+                run_id     TEXT NOT NULL,
+                user_id    UUID NOT NULL REFERENCES users(id),
+                version    INTEGER NOT NULL,
+                patch_id   TEXT,
+                author     TEXT,
+                session_id TEXT,
+                sequence   INTEGER,
+                base_version INTEGER,
+                lock_scope TEXT,
+                patch      JSONB NOT NULL,
+                result     JSONB NOT NULL,
+                created_at TIMESTAMPTZ DEFAULT now(),
+                PRIMARY KEY (run_id, user_id, version),
+                FOREIGN KEY (run_id, user_id)
+                    REFERENCES workspace_runs(run_id, user_id) ON DELETE CASCADE
+            )
+        """)
+        await _ensure_column(conn, "workspace_events", "session_id", "TEXT")
+        await _ensure_column(conn, "workspace_events", "sequence", "INTEGER")
+        await _ensure_column(conn, "workspace_events", "base_version", "INTEGER")
+        await _ensure_column(conn, "workspace_events", "lock_scope", "TEXT")
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS workspace_sessions (
+                run_id     TEXT NOT NULL,
+                user_id    UUID NOT NULL REFERENCES users(id),
+                session_id TEXT NOT NULL,
+                agent      TEXT NOT NULL,
+                stage      TEXT NOT NULL,
+                lock_scope TEXT NOT NULL,
+                status     TEXT NOT NULL,
+                base_version INTEGER NOT NULL,
+                last_seen_version INTEGER NOT NULL,
+                last_sequence INTEGER NOT NULL DEFAULT 0,
+                task_brief TEXT NOT NULL DEFAULT '',
+                working_memory JSONB NOT NULL DEFAULT '{}',
+                read_count INTEGER NOT NULL DEFAULT 0,
+                write_count INTEGER NOT NULL DEFAULT 0,
+                max_reads INTEGER NOT NULL DEFAULT 6,
+                max_writes INTEGER NOT NULL DEFAULT 4,
+                created_at TIMESTAMPTZ DEFAULT now(),
+                updated_at TIMESTAMPTZ DEFAULT now(),
+                ended_at   TIMESTAMPTZ,
+                PRIMARY KEY (run_id, user_id, session_id),
+                FOREIGN KEY (run_id, user_id)
+                    REFERENCES workspace_runs(run_id, user_id) ON DELETE CASCADE
+            )
+        """)
+        await conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS workspace_sessions_active_lock
+            ON workspace_sessions(run_id, user_id, lock_scope)
+            WHERE status = 'active'
+        """)
+        await _ensure_column(conn, "workspace_sessions", "task_brief", "TEXT NOT NULL DEFAULT ''")
+        await _ensure_column(conn, "workspace_sessions", "working_memory", "JSONB NOT NULL DEFAULT '{}'")
+        await _ensure_column(conn, "workspace_sessions", "read_count", "INTEGER NOT NULL DEFAULT 0")
+        await _ensure_column(conn, "workspace_sessions", "write_count", "INTEGER NOT NULL DEFAULT 0")
+        await _ensure_column(conn, "workspace_sessions", "max_reads", "INTEGER NOT NULL DEFAULT 6")
+        await _ensure_column(conn, "workspace_sessions", "max_writes", "INTEGER NOT NULL DEFAULT 4")
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS memory_items (
                 id          TEXT NOT NULL,
                 user_id     UUID NOT NULL REFERENCES users(id),
@@ -110,6 +185,20 @@ async def get_user_by_api_key(pool, api_key: str) -> dict[str, Any] | None:
     if row is None:
         return None
     return {"id": str(row["id"]), "name": row["name"]}
+
+
+async def _ensure_column(conn: Any, table: str, column: str, ddl_type: str) -> None:
+    exists = await conn.fetchval(
+        """
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_name = $1 AND column_name = $2
+        """,
+        table,
+        column,
+    )
+    if not exists:
+        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
 
 
 async def create_user(pool, name: str, api_key: str) -> str:

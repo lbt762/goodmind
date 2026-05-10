@@ -14,13 +14,11 @@ from langchain_core.runnables import RunnableConfig
 
 from src.agents.providers import get_registry
 from src.context import check_budget, trim_evidence_table
+from src.cot import ainvoke_with_private_cot
 from src.project import get_prompt, get_role_config
-from src.reasoning_chain import ReasoningChain
 from src.utils import (
     build_all_reports_text,
     build_messages,
-    count_words,
-    extract_evidence_ids,
     format_evidence_table,
     is_provider_fallback_error,
 )
@@ -71,8 +69,6 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
     provider = selection["provider"] if workspace else registry.get_stage_provider_name("draft")
     log_stage_model("draft", provider)
 
-    chain_data = state.get("reasoning_chain") or []
-    chain = ReasoningChain.from_list(chain_data)
     evidence_text = format_evidence_table(state.get("evidence_table", []))
     signals = state.get("routing_signals") or {}
     # Research needs full reports for comprehensive synthesis — no compaction.
@@ -95,9 +91,11 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         "safety_requirement": _PLAN.get("safety_requirement", ""),
         "routing_hints": _build_routing_hints(signals),
         "revision_context": _build_revision_context(state),
+        "interaction_brief": _format_interaction_brief(state.get("interaction_brief", [])),
+        "insight_ledger": _format_insight_ledger(state.get("insight_ledger", [])),
     }
     if workspace:
-        from src.workspace_prompts import build_workspace_prompt
+        from src.workspace.prompts import build_workspace_prompt
         prompt = build_workspace_prompt(workspace, "draft", variables)
     else:
         prompt = get_prompt("draft").format_map(variables)
@@ -111,6 +109,18 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
             "verification marked unsupported, unverified, fabricated, or "
             "needing external checks. Do not repeat numeric claims unless the "
             "provided evidence directly supports them.\n"
+        )
+    brief = variables["interaction_brief"]
+    ledger = variables["insight_ledger"]
+    if brief or ledger:
+        prompt += (
+            "\n\n--- STRUCTURED CROSS-PERSPECTIVE BRIEF ---\n"
+            f"{brief or '(no interaction brief)'}\n\n"
+            "--- INSIGHT LEDGER ---\n"
+            f"{ledger or '(no insight ledger)'}\n\n"
+            "You must consume these ledger and brief entries by turning them "
+            "into explicit trade-offs, dependencies, conflicts, caveats, or "
+            "recommendations. Do not merely mention that perspectives exist.\n"
         )
     # Draft gate retry: append the failed draft + specific feedback so the LLM
     # revises incrementally. Without this, it would regenerate from scratch and
@@ -126,7 +136,7 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
             f"--- END PREVIOUS DRAFT ---\n"
         )
 
-    chain.add_step("draft", "query", "reports + analysis + evidence", "Synthesizing draft plan")
+    messages = build_messages(_PLAN["system"], prompt)
 
     def _is_connection_error(e: Exception) -> bool:
         return is_provider_fallback_error(e)
@@ -136,7 +146,14 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         for attempt in range(3):
             try:
                 print(f"[INFO] draft: invoking {provider} (attempt {attempt + 1}/3)...", file=sys.stderr, flush=True)
-                resp = await llm.ainvoke(build_messages(_PLAN["system"], prompt))
+                resp = await ainvoke_with_private_cot(
+                    llm,
+                    messages,
+                    stage="draft",
+                    agent="draft",
+                    config=config,
+                    output_contract="reader-facing draft plan with inline [E###] citations",
+                )
                 print(f"[INFO] draft: received response", file=sys.stderr, flush=True)
                 return resp
             except Exception as e:
@@ -152,20 +169,21 @@ async def draft_node(state: "PipelineState", config: RunnableConfig) -> dict[str
         for fb_name, fb_llm in registry.get_fallback_chain("draft", exclude=provider):
             try:
                 print(f"[INFO] draft: trying {fb_name}", file=sys.stderr, flush=True)
-                return await fb_llm.ainvoke(build_messages(_PLAN["system"], prompt))
+                return await ainvoke_with_private_cot(
+                    fb_llm,
+                    messages,
+                    stage="draft",
+                    agent="draft",
+                    config=config,
+                    output_contract="reader-facing draft plan with inline [E###] citations",
+                )
             except Exception:
                 continue
         raise last_err
 
     resp = await _invoke_with_retry()
     text = resp.content
-    eids = extract_evidence_ids(text)
-    chain.add_step(
-        "draft", "conclude", "LLM draft",
-        f"{count_words(text)} words, {len(eids)} citations",
-        evidence_ids=eids,
-    )
-    return {"draft": text, "reasoning_chain": chain.to_list()}
+    return {"draft": text}
 
 
 def _build_revision_context(state: "PipelineState") -> str:
@@ -212,3 +230,39 @@ def _final_document_title_policy() -> str:
         "# 90-Day Implementation Roadmap\n"
         "Keep all evidence citations [E###] in the body of the relevant section."
     )
+
+
+def _format_interaction_brief(items: Any) -> str:
+    lines: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        related = ", ".join(
+            str(v) for v in item.get("related_insight_ids", []) or [] if str(v)
+        )
+        between = ", ".join(str(v) for v in item.get("between", []) or [] if str(v))
+        line = (
+            f"- {item.get('id', '')} [{item.get('type', '')}] "
+            f"{between}: {item.get('description', '')}"
+        ).strip()
+        if related:
+            line += f" Related insights: {related}."
+        instruction = str(item.get("draft_instruction") or "")
+        if instruction:
+            line += f" Instruction: {instruction}"
+        lines.append(line)
+    return "\n".join(lines[:30])
+
+
+def _format_insight_ledger(items: Any) -> str:
+    lines: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        if "draft" not in set(item.get("relevant_stages", []) or []):
+            continue
+        eids = " ".join(f"[{eid}]" for eid in item.get("evidence_ids", []) or [] if str(eid))
+        confidence = item.get("confidence", "")
+        line = f"- {item.get('id', '')} ({confidence}): {item.get('summary', '')} {eids}".strip()
+        lines.append(line)
+    return "\n".join(lines[:40])

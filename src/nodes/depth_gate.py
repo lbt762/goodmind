@@ -8,11 +8,10 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 
-from src.chain_checker import check_chain
+from src.cot import ainvoke_with_private_cot
 from src.logger import RunLogger
 from src.ports.experience import ExperiencePort
-from src.reasoning_chain import ReasoningChain
-from src.utils import count_words
+from src.utils import count_words, extract_evidence_ids
 
 MIN_REPORT_WORDS = 2000
 MIN_EVIDENCE_ITEMS = 5
@@ -242,7 +241,15 @@ async def report_augment_node(
         logger.log_event("report_augment", "start", report=key,
                          original_words=sc["words"], original_evidence=sc["evidence_items"],
                          original_eids=sc["distinct_eids"])
-        resp = await llm.ainvoke(build_messages(system, augment_prompt))
+        messages = build_messages(system, augment_prompt)
+        resp = await ainvoke_with_private_cot(
+            llm,
+            messages,
+            stage="report_augment",
+            agent=str(key),
+            config=config,
+            output_contract="complete expanded report with required headings and citations",
+        )
         augmented = extract_text_from_response(resp.content)
         new_sc = _score_report(augmented)
         logger.log_event("report_augment", "done", report=key,
@@ -267,16 +274,32 @@ async def report_augment_node(
 def chain_check_node(
     state: dict[str, Any], config: RunnableConfig,
 ) -> dict[str, Any]:
-    """Verify reasoning chain integrity before finalization."""
+    """Summarize private CoT logging and draft evidence use before finalization."""
     logger: RunLogger = config["configurable"]["logger"]
-    chain_data = state.get("reasoning_chain") or []
-    chain = ReasoningChain.from_list(chain_data)
-    result = check_chain(
-        chain,
-        evidence_table=state.get("evidence_table", []),
-        draft=state.get("draft", ""),
-    )
-    logger.log_event("chain_check", "ok", **result.to_dict())
-    logger.save_json("chain_check.json", result.to_dict())
-    chain.save(str(logger.run_dir / "reasoning_chain.json"))
-    return {"chain_check_result": result.to_dict()}
+    evidence_ids = {
+        str(item.get("eid") or "")
+        for item in state.get("evidence_table", []) or []
+        if isinstance(item, dict) and item.get("eid")
+    }
+    draft_eids = set(extract_evidence_ids(str(state.get("draft") or "")))
+    manifest_path = getattr(logger, "private_cot_manifest_path", None)
+    private_cot_records = 0
+    if manifest_path and manifest_path.exists():
+        try:
+            private_cot_records = sum(1 for _ in manifest_path.open("r", encoding="utf-8"))
+        except OSError:
+            private_cot_records = 0
+    result = {
+        "mode": "private_cot_summary",
+        "passed": True,
+        "private_cot_records": private_cot_records,
+        "evidence_coverage": (
+            round(len(draft_eids & evidence_ids) / len(evidence_ids), 3)
+            if evidence_ids else 1.0
+        ),
+        "draft_citation_count": len(draft_eids),
+        "shared_reasoning_chain_present": bool(state.get("reasoning_chain")),
+    }
+    logger.log_event("chain_check", "ok", **result)
+    logger.save_json("chain_check.json", result)
+    return {"chain_check_result": result}

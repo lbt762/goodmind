@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from src.adapters.base import BaseMemory
+from src.adapters.base import BaseMemory, normalize_upsert_items
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +83,13 @@ class FileMemory(BaseMemory):
         self._collection_name = collection
 
     async def upsert(self, items: list[dict[str, Any]]) -> None:
+        items = normalize_upsert_items(items)
         if not items:
             return
         ids, documents, metadatas = [], [], []
         for item in items:
-            item_id = str(item.get("id", ""))
-            text = str(item.get("text", ""))
-            if not item_id or not text.strip():
-                continue
+            item_id = item["id"]
+            text = item["text"]
             ids.append(item_id)
             documents.append(text)
             meta = dict(item.get("metadata") or {})

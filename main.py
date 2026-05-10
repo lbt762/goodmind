@@ -17,7 +17,8 @@ from src.container import build as build_container
 from src.graph import build_graph
 from src.logger import RunLogger
 from src.output import plan_to_markdown_fallback
-from src.workspace_state import WorkspaceState, create_initial_workspace
+from src.workspace.runtime import node_input_state
+from src.workspace.state import WorkspaceState, create_initial_workspace
 
 SEP = "=" * 60
 
@@ -85,6 +86,38 @@ def build_initial_state(
     )
 
 
+def _merge_stream_update(
+    state: WorkspaceState,
+    update: dict[str, Any],
+) -> WorkspaceState:
+    merged: WorkspaceState = {**state, **update}  # type: ignore[assignment]
+    for key in ("messages", "work_items", "patch_history"):
+        if key in update:
+            merged[key] = [  # type: ignore[literal-required]
+                *(state.get(key, []) or []),
+                *(update.get(key, []) or []),
+            ]
+    return merged
+
+
+def _recursion_limit_for_workspace(state: WorkspaceState) -> int:
+    """Size LangGraph's step cap from the configured workspace budgets."""
+    control = state.get("control", {}) or {}
+    budget = control.get("budget", {}) or {}
+    max_iterations = int(control.get("max_iterations", 12) or 12)
+    max_search_rounds = int(budget.get("max_search_rounds", 3) or 3)
+    max_verification_batches = int(budget.get("max_verification_batches", 12) or 12)
+    # Most expert actions are followed by a controller turn. Verification can
+    # legitimately add many extra turns because it is batched independently.
+    estimated_steps = 2 * (
+        max_iterations
+        + max_search_rounds
+        + max_verification_batches
+        + 12
+    )
+    return max(100, estimated_steps)
+
+
 async def run_workspace(
     *,
     initial_state: WorkspaceState,
@@ -97,16 +130,23 @@ async def run_workspace(
 
     providers = build_providers()
     container = build_container("default")
+    await container.workspace_store.init_run(
+        logger.run_id,
+        container.user_id,
+        initial_state,
+    )
     graph = build_graph()
     config = {
         "configurable": {
             "thread_id": logger.run_id,
+            "user_id": container.user_id,
             "providers": providers,
             "logger": logger,
             "memory": container.memory,
             "experience": container.experience,
+            "workspace_store": container.workspace_store,
         },
-        "recursion_limit": 100,
+        "recursion_limit": _recursion_limit_for_workspace(initial_state),
     }
 
     result: WorkspaceState = dict(initial_state)  # type: ignore[assignment]
@@ -118,7 +158,7 @@ async def run_workspace(
             if node_name.startswith("__"):
                 continue
             if update:
-                result.update(update)
+                result = _merge_stream_update(result, update)
             label = _NODE_LABELS.get(node_name, node_name)
             print(f"  [OK] {label}")
             logger.log_event("node_complete", "ok", node=node_name)
@@ -126,6 +166,10 @@ async def run_workspace(
             logger.save_snapshot(snapshot_idx, node_name, result)
             logger.save_artifacts(result.get("artifacts", {}))
 
+    try:
+        result = await container.workspace_store.get_snapshot(logger.run_id)
+    except Exception:
+        pass
     _save_outputs(logger, result)
     _record_experience(logger.run_id, result, container=container)
     return result
@@ -153,9 +197,9 @@ async def resume_pipeline(run_id: str) -> None:
 
 
 def _save_outputs(logger: RunLogger, state: WorkspaceState) -> None:
-    legacy = state.get("legacy", {})
-    plan = legacy.get("final_plan")
-    markdown = legacy.get("final_markdown")
+    flat = node_input_state(state)
+    plan = flat.get("final_plan")
+    markdown = flat.get("final_markdown")
     if plan:
         logger.save_json("final_plan.json", plan)
         md = markdown or plan_to_markdown_fallback(plan)
@@ -179,15 +223,15 @@ def _record_experience(run_id: str, state: dict[str, Any], container=None) -> No
     try:
         if container is None:
             container = build_container("default")
-        legacy = state.get("legacy", {})
+        flat = node_input_state(state)  # type: ignore[arg-type]
         exp = container.experience
         exp.record_run(
             run_id=run_id,
-            perspectives=legacy.get("perspectives", []),
-            reports=legacy.get("reports", []),
-            evidence_count=len(legacy.get("evidence_table", [])),
-            success=bool(legacy.get("final_plan")),
-            error="" if legacy.get("final_plan") else "no final_plan",
+            perspectives=flat.get("perspectives", []),
+            reports=flat.get("reports", []),
+            evidence_count=len(flat.get("evidence_table", [])),
+            success=bool(flat.get("final_plan")),
+            error="" if flat.get("final_plan") else "no final_plan",
         )
         suggestions = exp.analyze_run(run_id)
         if suggestions:

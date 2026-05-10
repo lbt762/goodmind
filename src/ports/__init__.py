@@ -1,1 +1,1 @@
-# Ports — abstract interfaces between pipeline and storage backends.
+# Ports: abstract interfaces between pipeline and storage backends.
