@@ -1,31 +1,69 @@
 import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from typing import Any
 
 import httpx
 
 from src.config import URL_CHECK_PROBE_MULTIPLIER, URL_CHECK_TIMEOUT_SECONDS
-from src.search.adapters import SearchAdapter, build_search_adapters
-from src.utils import clean_text, json_safe, query_tokens, rrf_fusion
+from src.constants import SEARCH_ADAPTER_TIMEOUT_SECONDS
+from src.search.adapters import SearchAdapter, SearchMode, build_search_adapters
+from src.utils import (
+    await_with_hard_timeout,
+    clean_text,
+    json_safe,
+    query_tokens,
+    rrf_fusion,
+)
 
-_SEARCH_ADAPTERS: list[SearchAdapter] | None = None
+RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
-def _get_adapters() -> list[SearchAdapter]:
-    global _SEARCH_ADAPTERS
-    if _SEARCH_ADAPTERS is None:
-        _SEARCH_ADAPTERS = build_search_adapters()
-    return _SEARCH_ADAPTERS
+def _get_adapters(mode: SearchMode = "auto") -> list[SearchAdapter]:
+    return build_search_adapters(mode)
 
 
 async def _safe_adapter_search(
     adapter: SearchAdapter, query: str, top_k: int,
     client: httpx.AsyncClient,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+    timeout_seconds: float = SEARCH_ADAPTER_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    try:
-        results = await adapter.search(query=query, top_k=top_k, client=client)
-        return {"adapter": adapter.name, "results": results, "error": None}
-    except Exception as ex:
-        return {"adapter": adapter.name, "results": [], "error": f"{type(ex).__name__}: {ex}"}
+    async def _run() -> dict[str, Any]:
+        try:
+            results = await await_with_hard_timeout(
+                adapter.search(query=query, top_k=top_k, client=client),
+                max(0.01, float(timeout_seconds)),
+                operation=f"search adapter {adapter.name}",
+                cancel_grace_seconds=0.05,
+            )
+            return {"adapter": adapter.name, "results": results, "error": None}
+        except TimeoutError as ex:
+            detail = str(ex) or (
+                f"{adapter.name} exceeded {float(timeout_seconds):g}s timeout"
+            )
+            return {
+                "adapter": adapter.name,
+                "results": [],
+                "error": f"TimeoutError: {detail}",
+                "retryable": True,
+            }
+        except Exception as ex:
+            retryable = isinstance(ex, (ConnectionError, httpx.TimeoutException, httpx.NetworkError))
+            if isinstance(ex, httpx.HTTPStatusError):
+                retryable = ex.response.status_code in RETRYABLE_HTTP_STATUS
+            return {
+                "adapter": adapter.name,
+                "results": [],
+                "error": f"{type(ex).__name__}: {ex}",
+                "retryable": retryable,
+            }
+
+    if semaphore is None:
+        return await _run()
+    async with semaphore:
+        return await _run()
 
 
 def merge_search_results(
@@ -39,10 +77,19 @@ def merge_search_results(
     and at higher ranks.
     """
     ranked_lists: list[list[dict[str, Any]]] = []
+    if not isinstance(adapter_runs, (list, tuple)):
+        return []
     for run in adapter_runs:
+        if not isinstance(run, dict):
+            continue
         adapter_name = str(run.get("adapter"))
         cleaned: list[dict[str, Any]] = []
-        for source in run.get("results", []):
+        raw_results = run.get("results", [])
+        if not isinstance(raw_results, (list, tuple)):
+            raw_results = []
+        for source in raw_results:
+            if not isinstance(source, dict):
+                continue
             url = clean_text(str(source.get("url", "")), limit=500)
             title = clean_text(str(source.get("title", "")))
             snippet = clean_text(str(source.get("snippet", "")))
@@ -79,16 +126,17 @@ def score_candidate(query: str, source: dict[str, Any], qtok: list[str] | None =
 
     # Optimize: use set intersection instead of O(n*m) string search
     qtok_set = set(qtok)
-    title_words = set(title.split())
-    snippet_words = set(snippet.split())
+    title_words = set(query_tokens(title))
+    snippet_words = set(query_tokens(snippet))
     title_hits = len(qtok_set & title_words)
     snippet_hits = len(qtok_set & snippet_words)
 
     phrase = " ".join(qtok[:3]).strip()
     phrase_boost = 2.0 if phrase and phrase in f"{title} {snippet}" else 0.0
+    title_boost = 2.5 * len(qtok_set) if title == query.lower() else 0.0
     provider_boost = 0.5 * pcount
     brevity_penalty = min(len(snippet), 500) / 2000.0
-    return (2.5 * title_hits) + (1.2 * snippet_hits) + phrase_boost + provider_boost - brevity_penalty
+    return (2.5 * title_hits) + (1.2 * snippet_hits) + phrase_boost + title_boost + provider_boost - brevity_penalty
 
 
 def rerank(query: str, merged: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,21 +219,40 @@ async def apply_reachability(
 async def search_with_diagnostics(
     query: str, top_k: int = 5,
     client: httpx.AsyncClient | None = None,
+    *,
+    mode: SearchMode = "auto",
+    probe_urls: bool = True,
+    reserve_request: Callable[[str], Awaitable[bool]] | None = None,
+    adapter_slots: asyncio.Semaphore | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    adapters = _get_adapters()
+    adapters = _get_adapters(mode)
+    fallback = next((adapter for adapter in adapters if adapter.name == "duckduckgo"), None) if mode == "web" else None
 
     own_client = client is None
     c = client or httpx.AsyncClient(
         timeout=30,
         headers={"User-Agent": "ResearchPlanner/2.0 (+langgraph)"},
     )
+
+    async def dispatch(adapter: SearchAdapter) -> dict[str, Any]:
+        async with adapter_slots if adapter_slots is not None else nullcontext():
+            if reserve_request is not None and not await reserve_request(adapter.name):
+                return {"adapter": adapter.name, "results": [], "error": "External request budget exhausted", "budget_exhausted": True}
+            return await _safe_adapter_search(adapter, query, max(top_k * 2, top_k), c)
+
     try:
         runs = await asyncio.gather(
-            *[_safe_adapter_search(a, query, max(top_k * 2, top_k), c) for a in adapters],
+            *(dispatch(adapter) for adapter in adapters if adapter is not fallback),
         )
         merged = merge_search_results(runs, query_origin=query)
         ranked = rerank(query, merged)
-        ordered, reach_diag = await apply_reachability(ranked, top_k, c)
+        if not ranked and fallback is not None:
+            runs.append(await dispatch(fallback))
+            ranked = rerank(query, merge_search_results(runs, query_origin=query))
+        if probe_urls:
+            ordered, reach_diag = await apply_reachability(ranked, top_k, c)
+        else:
+            ordered, reach_diag = ranked, {}
     finally:
         if own_client:
             await c.aclose()
@@ -201,7 +268,17 @@ async def search_with_diagnostics(
     diagnostics = {
         "query": query,
         "adapters": [
-            {"adapter": r["adapter"], "error": r["error"], "result_count": len(r["results"])}
+            {
+                "adapter": str(r.get("adapter", "")) if isinstance(r, dict) else "",
+                "error": str(r.get("error") or "") if isinstance(r, dict) else "invalid adapter result",
+                "retryable": bool(r.get("retryable")) if isinstance(r, dict) else False,
+                "budget_exhausted": bool(r.get("budget_exhausted")) if isinstance(r, dict) else False,
+                "result_count": (
+                    len(r.get("results", []))
+                    if isinstance(r, dict) and isinstance(r.get("results", []), (list, tuple))
+                    else 0
+                ),
+            }
             for r in runs
         ],
         "merged_count": len(merged),

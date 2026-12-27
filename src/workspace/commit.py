@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 
 from src.content_index import build_content_index, compact_content_index
-from src.workspace.adapters import (
-    extract_workspace_patches,
-    native_update_for_explicit_patches,
-)
+from src.cot import contains_private_cot
+from src.workspace.adapters import extract_agent_patches, native_update_for_explicit_patches
 from src.workspace.blackboard import session_budget_for_stage
 from src.workspace.reducer import apply_workspace_patch
 from src.workspace.runtime import (
@@ -18,42 +17,46 @@ from src.workspace.runtime import (
     compute_quality,
     default_lock_scope,
 )
-from src.workspace.state import WorkspacePatch, WorkspaceState
+from src.workspace.state import WorkspacePatch, WorkspaceState, merge_patch_history, merge_work_items
+
+
+def _safe_list(value: Any) -> list[Any]:
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def apply_workspace_patches(
     state: WorkspaceState,
     patches: list[WorkspacePatch],
 ) -> dict[str, Any]:
+    state = state if isinstance(state, dict) else {}  # type: ignore[assignment]
+    if not isinstance(patches, (list, tuple)):
+        return {}
+    patches = [patch for patch in patches if isinstance(patch, dict)]
     if not patches:
         return {}
 
     full_update: dict[str, Any] = {}
     graph_update: dict[str, Any] = {}
     patch_history_delta: list[dict[str, Any]] = []
-    work_items_delta: list[dict[str, Any]] = []
     messages_delta: list[dict[str, Any]] = []
     for patch in patches:
         patch_state = {**state, **full_update}
         patch_update = apply_workspace_patch(patch_state, patch)
-        previous_work_items = list(patch_state.get("work_items", []))
-        previous_messages = list(patch_state.get("messages", []))
+        previous_messages = _safe_list(patch_state.get("messages", []))
         for key, value in patch_update.items():
             if key == "patch_history":
                 patch_history_delta.extend(value)
-                full_update[key] = [
-                    *patch_state.get("patch_history", []),
-                    *value,
-                ]
-            elif key == "work_items":
-                next_items = list(value)
-                if next_items[:len(previous_work_items)] == previous_work_items:
-                    work_items_delta.extend(next_items[len(previous_work_items):])
-                else:
-                    work_items_delta.extend(next_items)
-                full_update[key] = next_items
             elif key == "messages":
-                next_messages = list(value)
+                next_messages = _safe_list(value)
                 if next_messages[:len(previous_messages)] == previous_messages:
                     messages_delta.extend(next_messages[len(previous_messages):])
                 else:
@@ -73,20 +76,28 @@ def apply_workspace_patches(
     )
     if patch_history_delta:
         graph_update["patch_history"] = patch_history_delta
-    if work_items_delta:
-        graph_update["work_items"] = work_items_delta
     if messages_delta:
         graph_update["messages"] = messages_delta
     return graph_update
 
 
 async def latest_state(state: WorkspaceState, config: RunnableConfig) -> WorkspaceState:
-    store = config.get("configurable", {}).get("workspace_store")
-    run_id = config.get("configurable", {}).get("thread_id")
+    config = config if isinstance(config, dict) else {}  # type: ignore[assignment]
+    configurable = config.get("configurable", {})
+    if not isinstance(configurable, dict) or configurable.get("_workspace_store_disabled"):
+        return state
+    store = configurable.get("workspace_store")
+    run_id = configurable.get("thread_id")
     if store and run_id:
         try:
-            return await store.get_snapshot(run_id)
+            snapshot = await store.get_snapshot(run_id)
+            return snapshot if isinstance(snapshot, dict) else state
         except KeyError:
+            return state
+        except Exception:
+            # A damaged/temporarily unavailable store must not prevent a
+            # resumed graph from using the state already in memory.  The
+            # caller's sync path will disable the store if writes fail.
             return state
     return state
 
@@ -98,10 +109,29 @@ async def commit_update(
     *,
     node: str,
 ) -> WorkspaceState:
-    explicit = extract_workspace_patches(update)
+    config = config if isinstance(config, dict) else {}  # type: ignore[assignment]
+    if not isinstance(update, dict):
+        update = {}
+    explicit = extract_agent_patches(update)
     native_update = native_update_for_explicit_patches(update, explicit)
     patches = build_workspace_patches_from_update(state, native_update, node=node)
     return await commit_patches(state, config, [*patches, *explicit], node=node)
+
+
+def _commit_patches_locally(
+    state: WorkspaceState, config: RunnableConfig, patches: list[WorkspacePatch], *, node: str,
+) -> WorkspaceState:
+    update = apply_workspace_patches(state, patches)
+    version = _safe_int(state.get("version", 0), 0)
+    log_model_write_trace(
+        config, node=node, patch_results=update.get("patch_history", []),
+        patches=[patch for patch in patches if not contains_private_cot(patch)],
+        before_version=version, after_version=version,
+    )
+    committed: WorkspaceState = {**state, **update}  # type: ignore[assignment]
+    if "patch_history" in update:
+        committed["patch_history"] = merge_patch_history(state.get("patch_history", []), update["patch_history"])
+    return committed
 
 
 async def commit_patches(
@@ -112,25 +142,26 @@ async def commit_patches(
     node: str = "workspace",
     session: dict[str, Any] | None = None,
 ) -> WorkspaceState:
-    store = config.get("configurable", {}).get("workspace_store")
-    run_id = config.get("configurable", {}).get("thread_id")
+    config = config if isinstance(config, dict) else {}  # type: ignore[assignment]
+    if not isinstance(patches, (list, tuple)):
+        patches = []
+    patches = [patch for patch in patches if isinstance(patch, dict)]
+    configurable = config.get("configurable", {})
+    if not isinstance(configurable, dict):
+        configurable = {}
+    store = configurable.get("workspace_store")
+    run_id = configurable.get("thread_id")
+    if configurable.get("_workspace_store_disabled"):
+        store = None
     if not store or not run_id:
-        update = apply_workspace_patches(state, patches)
-        log_model_write_trace(
-            config,
-            node=node,
-            patch_results=update.get("patch_history", []) or [],
-            patches=patches,
-            before_version=int(state.get("version", 0) or 0),
-            after_version=int(({**state, **update}).get("version", state.get("version", 0)) or 0),
-        )
-        return {**state, **update}  # type: ignore[return-value]
+        return _commit_patches_locally(state, config, patches, node=node)
 
     current = state
-    sequence = int((session or {}).get("last_sequence", 0) or 0)
+    sequence = _safe_int((session or {}).get("last_sequence", 0), 0)
     active_session = session
     close_session = session is None
     success = False
+    applied_count = 0
     try:
         for patch in patches:
             patch = dict(patch)
@@ -153,11 +184,11 @@ async def commit_patches(
                         },
                         **session_budget_for_stage(node),
                     )
-                    sequence = int(active_session.get("last_sequence", 0) or 0)
+                    sequence = _safe_int(active_session.get("last_sequence", 0), 0)
                 sequence += 1
                 patch["session_id"] = active_session["session_id"]
                 patch["sequence"] = sequence
-                patch["base_version"] = int(current.get("version", 0) or 0)
+                patch["base_version"] = _safe_int(current.get("version", 0), 0)
                 patch["lock_scope"] = lock_scope
                 result = await store.apply_session_patch(
                     run_id,
@@ -172,11 +203,13 @@ async def commit_patches(
                     node=node,
                     patch_results=[result],
                     patches=[patch],
-                    before_version=int(patch.get("base_version", 0) or 0),
-                    after_version=int(current.get("version", 0) or 0),
+                    before_version=_safe_int(patch.get("base_version", 0), 0),
+                    after_version=_safe_int(current.get("version", 0), 0),
                 )
                 active_session["last_sequence"] = sequence
-                active_session["last_seen_version"] = int(current.get("version", 0) or 0)
+                active_session["last_seen_version"] = _safe_int(
+                    current.get("version", 0), 0
+                )
             else:
                 patch.setdefault("lock_scope", lock_scope)
                 result = await store.apply_patch(run_id, patch)
@@ -186,15 +219,60 @@ async def commit_patches(
                     node=node,
                     patch_results=[result],
                     patches=[patch],
-                    before_version=int(patch.get("base_version", current.get("version", 0)) or 0),
-                    after_version=int(current.get("version", 0) or 0),
+                    before_version=_safe_int(
+                        patch.get("base_version", current.get("version", 0)),
+                        _safe_int(current.get("version", 0), 0),
+                    ),
+                    after_version=_safe_int(current.get("version", 0), 0),
                 )
+            applied_count += 1
         success = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # Persistence is durable enhancement, not a reason to discard a
+        # running research job.  Disable the unhealthy adapter for the rest
+        # of this run and continue with a conservative in-memory projection.
+        # Explicit patch rejections are not applied locally: retrying them
+        # through the controller is safer than bypassing revision/private-data
+        # checks performed by the store.
+        configurable["_workspace_store_disabled"] = True
+        logger = configurable.get("logger")
+        if logger and hasattr(logger, "log_event"):
+            try:
+                logger.log_event(
+                    "workspace_store",
+                    "warning",
+                    message="workspace patch persistence failed; continuing in memory",
+                    node=node,
+                    error=f"{type(exc).__name__}: {exc}"[:500],
+                )
+            except Exception:
+                pass
+        if "workspace patch rejected" not in str(exc).lower():
+            pending = patches[applied_count:]
+            if pending:
+                try:
+                    current = _commit_patches_locally(current, config, pending, node=node)
+                except Exception:
+                    pass
+        return current
     finally:
         if active_session is not None and close_session and hasattr(store, "end_session"):
             status = "completed" if success else "failed"
-            await store.end_session(run_id, active_session["session_id"], status=status)
-    return await store.get_snapshot(run_id)
+            try:
+                await store.end_session(run_id, active_session["session_id"], status=status)
+            except Exception:
+                # Cleanup must not mask the provider/patch error that caused
+                # the session to unwind.  The next run can reconcile the
+                # stale session from its persisted snapshot.
+                pass
+    try:
+        snapshot = await store.get_snapshot(run_id)
+        return snapshot if isinstance(snapshot, dict) else current
+    except Exception:
+        configurable["_workspace_store_disabled"] = True
+        return current
 
 
 async def sync_runtime_update(
@@ -202,48 +280,83 @@ async def sync_runtime_update(
     config: RunnableConfig,
     update: dict[str, Any],
 ) -> WorkspaceState:
-    store = config.get("configurable", {}).get("workspace_store")
-    run_id = config.get("configurable", {}).get("thread_id")
+    config = config if isinstance(config, dict) else {}  # type: ignore[assignment]
+    configurable = config.get("configurable", {})
+    if not isinstance(configurable, dict):
+        configurable = {}
+    store = configurable.get("workspace_store")
+    run_id = configurable.get("thread_id")
     next_state = merge_for_snapshot(state, update)
-    if store and run_id:
-        if hasattr(store, "get_snapshot"):
-            try:
-                persisted = await store.get_snapshot(run_id)
-                next_state["version"] = int(persisted.get("version", next_state.get("version", 0)) or 0)
-            except KeyError:
-                pass
-        if hasattr(store, "update_snapshot"):
-            await store.update_snapshot(
-                run_id,
-                next_state,
-                status=next_state.get("run", {}).get("status", "running"),
-            )
-        else:
-            await store.init_run(
-                run_id,
-                str(config.get("configurable", {}).get("user_id", "default")),
-                next_state,
-            )
-        saved = await store.get_snapshot(run_id)
-        saved["quality"] = compute_quality(
-            saved,
-            saved.get("quality", {}),
-            issues=saved.get("issues", {}),
-            sections=saved.get("sections", {}),
-            evidence_links=saved.get("evidence_links", {}),
-        )
-        if hasattr(store, "update_snapshot"):
-            await store.update_snapshot(
-                run_id,
+    if store and run_id and not configurable.get("_workspace_store_disabled"):
+        try:
+            if hasattr(store, "get_snapshot"):
+                try:
+                    persisted = await store.get_snapshot(run_id)
+                    if isinstance(persisted, dict):
+                        next_state["version"] = _safe_int(
+                            persisted.get("version", next_state.get("version", 0)),
+                            _safe_int(next_state.get("version", 0), 0),
+                        )
+                except KeyError:
+                    pass
+            if hasattr(store, "update_snapshot"):
+                run = next_state.get("run", {}) if isinstance(next_state.get("run", {}), dict) else {}
+                await store.update_snapshot(
+                    run_id,
+                    next_state,
+                    status=run.get("status", "running"),
+                )
+            else:
+                await store.init_run(
+                    run_id,
+                    str(configurable.get("user_id", "default")),
+                    next_state,
+                )
+            saved = await store.get_snapshot(run_id)
+            if not isinstance(saved, dict):
+                raise ValueError("workspace store returned a non-object snapshot")
+            saved["quality"] = compute_quality(
                 saved,
-                status=saved.get("run", {}).get("status", "running"),
+                saved.get("quality", {}),
+                issues=saved.get("issues", {}),
+                sections=saved.get("sections", {}),
+                evidence_links=saved.get("evidence_links", {}),
             )
-        graph_update: dict[str, Any] = dict(saved)
-        for key in ("messages", "work_items", "patch_history"):
-            old = list(state.get(key, []) or [])
-            new = list(saved.get(key, []) or [])
-            graph_update[key] = new[len(old):] if new[:len(old)] == old else update.get(key, [])
-        return graph_update  # type: ignore[return-value]
+            if hasattr(store, "update_snapshot"):
+                run = saved.get("run", {}) if isinstance(saved.get("run", {}), dict) else {}
+                await store.update_snapshot(
+                    run_id,
+                    saved,
+                    status=run.get("status", "running"),
+                )
+            graph_update: dict[str, Any] = dict(saved)
+            old_messages = _safe_list(state.get("messages", []))
+            saved_messages = _safe_list(saved.get("messages", []))
+            graph_update["messages"] = (
+                saved_messages[len(old_messages):]
+                if saved_messages[:len(old_messages)] == old_messages
+                else _safe_list(update.get("messages", []))
+            )
+            return graph_update  # type: ignore[return-value]
+        except Exception as exc:
+            # A transient/locked/corrupt persistence adapter should not erase
+            # the in-memory graph progress.  Main's per-node snapshots remain
+            # available for recovery; disable this adapter for the remainder
+            # of the run so later nodes do not repeatedly fail on the same
+            # backend operation.
+            configurable["_workspace_store_disabled"] = True
+            logger = configurable.get("logger")
+            if logger and hasattr(logger, "log_event"):
+                try:
+                    logger.log_event(
+                        "workspace_store",
+                        "warning",
+                        message="workspace persistence failed; continuing in memory",
+                        error=f"{type(exc).__name__}: {exc}"[:500],
+                    )
+                except Exception:
+                    pass
+            return next_state
     return next_state
 
 
@@ -251,17 +364,21 @@ def merge_for_snapshot(
     state: WorkspaceState,
     update: dict[str, Any],
 ) -> WorkspaceState:
+    state = state if isinstance(state, dict) else {}  # type: ignore[assignment]
+    update = update if isinstance(update, dict) else {}
     next_state: WorkspaceState = {**state, **update}  # type: ignore[assignment]
-    for key in ("messages", "work_items", "patch_history"):
-        if key in update:
-            next_state[key] = [  # type: ignore[literal-required]
-                *(state.get(key, []) or []),
-                *(update.get(key, []) or []),
-            ]
+    if "messages" in update:
+        next_state["messages"] = [*_safe_list(state.get("messages", [])), *_safe_list(update["messages"])]
+    if "work_items" in update:
+        next_state["work_items"] = merge_work_items(state.get("work_items", []), update["work_items"])
+    if "patch_history" in update:
+        next_state["patch_history"] = merge_patch_history(state.get("patch_history", []), update["patch_history"])
     return next_state
 
 
 def attach_workspace(config: RunnableConfig, state: WorkspaceState) -> None:
+    if not isinstance(config, dict):
+        return
     configurable = config.setdefault("configurable", {})
     configurable["workspace"] = state
     logger = configurable.get("logger")
@@ -282,7 +399,9 @@ def log_model_write_trace(
     before_version: int,
     after_version: int,
 ) -> None:
-    logger = config.get("configurable", {}).get("logger")
+    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+    configurable = configurable if isinstance(configurable, dict) else {}
+    logger = configurable.get("logger")
     if not logger or not hasattr(logger, "save_model_write"):
         return
     patch_by_id = {
@@ -322,7 +441,9 @@ def latest_model_selection_for_node(
     config: RunnableConfig,
     node: str,
 ) -> dict[str, Any]:
-    pending = config.get("configurable", {}).get("_workspace_model_selections", []) or []
+    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+    configurable = configurable if isinstance(configurable, dict) else {}
+    pending = configurable.get("_workspace_model_selections", []) or []
     if not isinstance(pending, list):
         return {}
     aliases = selection_stage_aliases(node)

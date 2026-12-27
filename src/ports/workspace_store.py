@@ -17,6 +17,15 @@ class WorkspaceStorePort(Protocol):
         """Create or replace the initial workspace snapshot for a run."""
         ...
 
+    async def resume_run(
+        self,
+        run_id: str,
+        user_id: str,
+        workspace: WorkspaceState,
+    ) -> int:
+        """Restore a checkpoint with a fresh version and retain events and sessions."""
+        ...
+
     async def update_snapshot(
         self,
         run_id: str,

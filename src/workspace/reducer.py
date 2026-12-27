@@ -25,6 +25,7 @@ from src.workspace.state import (
     WorkspacePatch,
     WorkspaceState,
     issue_id,
+    merge_work_items,
 )
 
 
@@ -34,29 +35,60 @@ def _scrub_workspace_value(value: Any) -> tuple[Any, list[str]]:
     return clean, [*warnings, *highlight_warnings]
 
 
+def _safe_int(value: Any, default: int = 0, *, minimum: int | None = None) -> int:
+    """Coerce persisted/LLM values without letting one bad field abort a patch."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    return parsed
+
+
+def _next_revision(item: dict[str, Any]) -> int:
+    return _safe_int(item.get("revision", 0), 0, minimum=0) + 1
+
+
 def apply_workspace_patch(
     workspace: WorkspaceState,
     patch: WorkspacePatch,
 ) -> dict[str, Any]:
     """Apply a structured workspace patch with revision conflict checks."""
-    artifacts = deepcopy(workspace.get("artifacts", {}))
-    sections = deepcopy(workspace.get("sections", {}))
-    evidence_links = deepcopy(workspace.get("evidence_links", {}))
-    issues = deepcopy(workspace.get("issues", {}))
-    queries = deepcopy(workspace.get("queries", {}))
-    evidence = deepcopy(workspace.get("evidence", {}))
-    plan = deepcopy(workspace.get("plan", {}))
-    control = deepcopy(workspace.get("control", {}))
-    messages = list(workspace.get("messages", []))
-    work_items = list(workspace.get("work_items", []))
+    workspace = workspace if isinstance(workspace, dict) else {}
+    patch = patch if isinstance(patch, dict) else {}
+
+    def _mapping(key: str) -> dict[str, Any]:
+        value = workspace.get(key, {})
+        return deepcopy(value) if isinstance(value, dict) else {}
+
+    def _dict_list(key: str) -> list[dict[str, Any]]:
+        value = workspace.get(key, [])
+        return [deepcopy(item) for item in value if isinstance(item, dict)] \
+            if isinstance(value, (list, tuple)) else []
+
+    artifacts = _mapping("artifacts")
+    sections = _mapping("sections")
+    evidence_links = _mapping("evidence_links")
+    issues = _mapping("issues")
+    queries = _mapping("queries")
+    evidence = _mapping("evidence")
+    plan = _mapping("plan")
+    control = _mapping("control")
+    messages = _dict_list("messages")
+    work_items = merge_work_items([], _dict_list("work_items"))
+
+    raw_ops = patch.get("ops", [])
+    ops = [op for op in raw_ops if isinstance(op, dict)] \
+        if isinstance(raw_ops, (list, tuple)) else []
 
     result: PatchResult = {
         "patch_id": patch.get("patch_id", ""),
         "author": patch.get("author", ""),
         "session_id": patch.get("session_id", ""),
-        "sequence": int(patch.get("sequence", 0) or 0),
-        "base_version": int(patch.get("base_version", 0) or 0),
-        "lock_scope": patch.get("lock_scope", ""),
+        "sequence": _safe_int(patch.get("sequence", 0)),
+        "base_version": _safe_int(patch.get("base_version", 0)),
+        "lock_scope": str(patch.get("lock_scope", "") or ""),
         "applied_ops": [],
         "rejected_ops": [],
         "created_issue_ids": [],
@@ -64,8 +96,9 @@ def apply_workspace_patch(
         "status": "applied",
     }
 
-    base_revisions = patch.get("base_revisions", {}) or {}
-    for op in patch.get("ops", []) or []:
+    base_revisions = patch.get("base_revisions", {})
+    base_revisions = base_revisions if isinstance(base_revisions, dict) else {}
+    for op in ops:
         if contains_private_cot(op):
             _reject_op(result, op, "private CoT material cannot be written to the shared workspace")
             continue
@@ -100,10 +133,13 @@ def apply_workspace_patch(
         else:
             _reject_op(result, op, "unsupported or invalid patch operation")
 
-    for iid in patch.get("resolves_issue_ids", []) or []:
-        if iid in issues and issues[iid].get("status") != "resolved":
-            issues[iid]["status"] = "resolved"
-            issues[iid]["resolved_by"] = patch.get("author", "")
+    raw_resolved = patch.get("resolves_issue_ids", [])
+    raw_resolved = raw_resolved if isinstance(raw_resolved, (list, tuple, set)) else []
+    for iid in raw_resolved:
+        issue = issues.get(iid)
+        if isinstance(issue, dict) and issue.get("status") != "resolved":
+            issue["status"] = "resolved"
+            issue["resolved_by"] = patch.get("author", "")
             result["resolved_issue_ids"].append(iid)
 
     if result["rejected_ops"]:
@@ -145,8 +181,14 @@ def _revision_rejection(
     if current is None:
         return ""
 
-    expected = int(base_revisions.get(target_id, 0))
-    actual = int(current.get("revision", 0))
+    try:
+        expected = int(base_revisions.get(target_id, 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        expected = 0
+    try:
+        actual = int(current.get("revision", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        actual = 0
     if expected != actual:
         if _same_session_update(current, patch, expected, actual):
             return ""
@@ -165,8 +207,14 @@ def _same_session_update(
         return False
     if str(current.get("last_session_id") or "") != session_id:
         return False
-    sequence = int(patch.get("sequence", 0) or 0)
-    last_sequence = int(current.get("last_sequence", 0) or 0)
+    try:
+        sequence = int(patch.get("sequence", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        sequence = 0
+    try:
+        last_sequence = int(current.get("last_sequence", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        last_sequence = 0
     return sequence > last_sequence and expected <= actual
 
 
@@ -187,6 +235,10 @@ def _apply_op(
 ) -> bool:
     name = op.get("op")
     value = op.get("value")
+
+    def _safe_list(raw: Any) -> list[Any]:
+        return list(raw) if isinstance(raw, (list, tuple, set)) else []
+
     if name == "create_query" and isinstance(value, dict):
         clean_value, _warnings = _scrub_workspace_value(value)
         query: Query = dict(clean_value)
@@ -209,19 +261,22 @@ def _apply_op(
         value, _warnings = _scrub_workspace_value(value)
         evidence["sources"] = [
             source
-            for source in value.get("sources", []) or []
+            for source in _safe_list(value.get("sources", []))
             if isinstance(source, dict)
         ]
         evidence["table"] = [
             item
-            for item in value.get("table", []) or []
+            for item in _safe_list(value.get("table", []))
             if isinstance(item, dict) and item.get("eid")
         ]
         return True
 
     if name == "upsert_evidence_source" and isinstance(value, dict):
         value, _warnings = _scrub_workspace_value(value)
-        sources = list(evidence.get("sources", []) or [])
+        sources = [
+            source for source in _safe_list(evidence.get("sources", []))
+            if isinstance(source, dict)
+        ]
         key = str(value.get("url") or value.get("id") or "")
         replaced = False
         if key:
@@ -237,7 +292,10 @@ def _apply_op(
 
     if name == "upsert_evidence_item" and isinstance(value, dict):
         value, _warnings = _scrub_workspace_value(value)
-        table = list(evidence.get("table", []) or [])
+        table = [
+            item for item in _safe_list(evidence.get("table", []))
+            if isinstance(item, dict)
+        ]
         eid = str(value.get("eid") or "")
         if not eid:
             return False
@@ -252,7 +310,10 @@ def _apply_op(
 
     if name == "append_evidence_diagnostic" and isinstance(value, dict):
         value, _warnings = _scrub_workspace_value(value)
-        diagnostics = list(evidence.get("diagnostics", []) or [])
+        diagnostics = [
+            item for item in _safe_list(evidence.get("diagnostics", []))
+            if isinstance(item, dict)
+        ]
         diagnostics.append(value)
         evidence["diagnostics"] = diagnostics
         return True
@@ -260,6 +321,17 @@ def _apply_op(
     if name == "update_plan" and isinstance(value, dict):
         value, _warnings = _scrub_workspace_value(value)
         plan.update(value)
+        return True
+
+    if name == "update_research_task" and isinstance(value, dict) and op.get("target_id"):
+        execution = plan.setdefault("research_execution", {"tasks": {}, "usage": {}})
+        task_id = str(op["target_id"])
+        tasks = execution.setdefault("tasks", {})
+        fields, _warnings = _scrub_workspace_value(value)
+        usage = fields.pop("run_usage", None)
+        tasks[task_id] = {**tasks.get(task_id, {}), **fields}
+        if isinstance(usage, dict):
+            execution["usage"] = usage
         return True
 
     if name == "update_control" and isinstance(value, dict):
@@ -279,7 +351,12 @@ def _apply_op(
         if not aid:
             return False
         artifact.setdefault("revision", 0)
-        artifact.setdefault("section_ids", [])
+        artifact["section_ids"] = [
+            str(item) for item in _safe_list(artifact.get("section_ids", []))
+        ]
+        artifact["evidence_ids"] = [
+            str(item) for item in _safe_list(artifact.get("evidence_ids", []))
+        ]
         _attach_content_index(artifact, target_type="artifact", target_id=str(aid))
         _mark_patch_owner(artifact, patch)
         artifacts[aid] = artifact
@@ -293,17 +370,21 @@ def _apply_op(
         if not sid or not aid:
             return False
         section.setdefault("revision", 0)
-        section.setdefault("evidence_ids", [])
-        section.setdefault("issue_ids", [])
+        section["evidence_ids"] = [
+            str(item) for item in _safe_list(section.get("evidence_ids", []))
+        ]
+        section["issue_ids"] = [
+            str(item) for item in _safe_list(section.get("issue_ids", []))
+        ]
         _attach_content_index(section, target_type="section", target_id=str(sid))
         _mark_patch_owner(section, patch)
         sections[sid] = section
         if aid in artifacts:
-            section_ids = list(artifacts[aid].get("section_ids", []))
+            section_ids = _safe_list(artifacts[aid].get("section_ids", []))
             if sid not in section_ids:
                 section_ids.append(sid)
             artifacts[aid]["section_ids"] = section_ids
-            artifacts[aid]["revision"] = int(artifacts[aid].get("revision", 0)) + 1
+            artifacts[aid]["revision"] = _next_revision(artifacts[aid])
             _mark_patch_owner(artifacts[aid], patch)
         return True
 
@@ -320,7 +401,7 @@ def _apply_op(
                 artifacts[aid][key] = value[key]
         if "content" in value:
             _attach_content_index(artifacts[aid], target_type="artifact", target_id=aid)
-        artifacts[aid]["revision"] = int(artifacts[aid].get("revision", 0)) + 1
+        artifacts[aid]["revision"] = _next_revision(artifacts[aid])
         _mark_patch_owner(artifacts[aid], patch)
         return True
 
@@ -332,7 +413,7 @@ def _apply_op(
         content = str(clean_value if clean_value is not None else "")
         sections[sid]["content"] = content
         _attach_content_index(sections[sid], target_type="section", target_id=sid)
-        sections[sid]["revision"] = int(sections[sid].get("revision", 0)) + 1
+        sections[sid]["revision"] = _next_revision(sections[sid])
         _mark_patch_owner(sections[sid], patch)
         return True
 
@@ -342,6 +423,8 @@ def _apply_op(
         if sid not in sections:
             return False
         for link_id, link in list(evidence_links.items()):
+            if not isinstance(link, dict):
+                continue
             if link.get("target_type") == "section" and link.get("target_id") == sid:
                 evidence_links.pop(link_id, None)
         eids: list[str] = []
@@ -370,7 +453,7 @@ def _apply_op(
         result["created_issue_ids"].append(iid)
         target_id = issue.get("target_id")
         if issue.get("target_type") == "section" and target_id in sections:
-            ids = list(sections[target_id].get("issue_ids", []))
+            ids = _safe_list(sections[target_id].get("issue_ids", []))
             if iid not in ids:
                 ids.append(iid)
             sections[target_id]["issue_ids"] = ids
@@ -382,15 +465,19 @@ def _apply_op(
             return False
         issues[iid]["status"] = "resolved"
         issues[iid]["resolved_by"] = patch.get("author", "")
+        rationale = str(op.get("rationale") or "")
+        if rationale:
+            issues[iid]["resolution_rationale"] = rationale
         result["resolved_issue_ids"].append(iid)
         return True
 
     if name == "create_work_item" and isinstance(value, dict):
         clean_value, _warnings = _scrub_workspace_value(value)
         item: WorkItem = dict(clean_value)
-        if not item.get("id"):
+        if not isinstance(item.get("id"), str) or not item["id"]:
             return False
-        work_items.append(item)
+        item.setdefault("status", "queued")
+        work_items[:] = merge_work_items(work_items, [item])
         return True
 
     if name == "supersede_artifact":
@@ -398,8 +485,25 @@ def _apply_op(
         if aid not in artifacts:
             return False
         artifacts[aid]["status"] = "superseded"
-        artifacts[aid]["revision"] = int(artifacts[aid].get("revision", 0)) + 1
+        artifacts[aid]["revision"] = _next_revision(artifacts[aid])
         _mark_patch_owner(artifacts[aid], patch)
+        # Sections and citation links are projections of the artifact.  Keep
+        # them out of downstream context/quality calculations once their
+        # parent revision is superseded; otherwise every draft rewrite leaves
+        # an additional active section and the prompt grows on each retry.
+        for sid, section in sections.items():
+            if not isinstance(section, dict) or str(section.get("artifact_id") or "") != aid:
+                continue
+            section["status"] = "superseded"
+            section["revision"] = _next_revision(section)
+            _mark_patch_owner(section, patch)
+            for link_id, link in list(evidence_links.items()):
+                if (
+                    isinstance(link, dict)
+                    and link.get("target_type") == "section"
+                    and str(link.get("target_id") or "") == str(sid)
+                ):
+                    evidence_links.pop(link_id, None)
         return True
 
     return False
@@ -408,7 +512,7 @@ def _apply_op(
 def _mark_patch_owner(item: dict[str, Any], patch: WorkspacePatch) -> None:
     session_id = str(patch.get("session_id") or "")
     patch_id = str(patch.get("patch_id") or "")
-    sequence = int(patch.get("sequence", 0) or 0)
+    sequence = _safe_int(patch.get("sequence", 0), 0, minimum=0)
     if session_id:
         item["last_session_id"] = session_id
     if patch_id:
@@ -428,7 +532,8 @@ def _attach_content_index(
         item["content"] = content
     if not content.strip():
         return
-    metadata = dict(item.get("metadata") or {})
+    raw_metadata = item.get("metadata")
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
     metadata["content_index"] = build_content_index(
         content,
         target_id=target_id,

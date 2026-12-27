@@ -2,60 +2,26 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 from pathlib import Path
 from typing import Any, Protocol
 
-from src.adapters.base import normalize_upsert_items
-
-logger = logging.getLogger(__name__)
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+from src.adapters.base import normalize_upsert_items, rerank_hits
+from src.document_fingerprints import chroma_document_fingerprints
+from src.rag_embeddings import embed_dense as _embedding_fn
+from src.workspace.paths import PROJECT_ROOT, chroma_data_dir
 
 _lock = threading.Lock()
 
 
 def _resolve_data_dir() -> Path:
     """Resolve chromadb data dir: workspace project or root-level."""
-    state_file = PROJECT_ROOT / "workspace.json"
-    if state_file.exists():
-        import json
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        active = state.get("active")
-        if active:
-            return PROJECT_ROOT / "projects" / active / "data" / "chromadb"
-    return PROJECT_ROOT / "data" / "chromadb"
-
-_MODEL_NAME = "BAAI/bge-m3"
+    return chroma_data_dir(root=PROJECT_ROOT)
 
 
 class MemoryBackend(Protocol):
     def upsert(self, items: list[dict[str, Any]]) -> None: ...
     def query(self, query: str, top_k: int) -> list[dict[str, Any]]: ...
-
-
-class _EmbeddingFn:
-    """Lazy-loaded BGE-M3 embedding wrapper for ChromaDB."""
-
-    def __init__(self) -> None:
-        self._model = None
-
-    def _load(self):
-        if self._model is not None:
-            return
-        from sentence_transformers import SentenceTransformer
-        logger.info("Loading embedding model %s (first call only)...", _MODEL_NAME)
-        self._model = SentenceTransformer(_MODEL_NAME)
-        logger.info("Embedding model loaded, dim=%d", self._model.get_sentence_embedding_dimension())
-
-    def __call__(self, input: list[str]) -> list[list[float]]:
-        self._load()
-        embeddings = self._model.encode(input, normalize_embeddings=True)
-        return embeddings.tolist()
-
-
-_embedding_fn = _EmbeddingFn()
 
 
 class ChromaMemory:
@@ -135,6 +101,18 @@ class ChromaMemory:
     def count(self) -> int:
         return self._collection.count()
 
+    def embed_document_units(self, texts: list[str]) -> list[list[float]]:
+        return _embedding_fn(texts)
+
+    def document_fingerprints(self, group: str) -> list[str]:
+        found = chroma_document_fingerprints(self._collection, group)
+        if group == "web" and self._collection_name in {"user", "pipeline"}:
+            other = "pipeline" if self._collection_name == "user" else "user"
+            names = {getattr(collection, "name", collection) for collection in self._client.list_collections()}
+            if other in names:
+                found.extend(chroma_document_fingerprints(self._client.get_collection(other), group))
+        return found
+
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         """Fetch specific items by ID. Returns list of {id, text, metadata}."""
         if not ids:
@@ -201,31 +179,12 @@ def memory_upsert(items: list[dict[str, Any]], scope: str = "cross_run") -> None
     _get_pipeline_memory().upsert(items)
 
 
-_reranker = None
-
-
-def _get_reranker():
-    """Lazy-load cross-encoder reranker for RAG results."""
-    global _reranker
-    if _reranker is None:
-        with _lock:
-            if _reranker is None:
-                try:
-                    from sentence_transformers import CrossEncoder
-                    _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-                    logger.info("Loaded reranker: cross-encoder/ms-marco-MiniLM-L-6-v2")
-                except Exception as e:
-                    logger.warning("Reranker unavailable: %s", e)
-                    _reranker = False  # sentinel: tried and failed
-    return _reranker if _reranker is not False else None
-
-
 def memory_query(
     query: str,
     top_k: int = 5,
     scope: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Query across both collections, rerank with cross-encoder, return top k.
+    """Query across both collections, rerank with ColBERT, return top k.
 
     Args:
         scope: Filter by memory scope (run_local/cross_run/global). None = all.
@@ -238,13 +197,7 @@ def memory_query(
     if not merged:
         return []
 
-    # Rerank with cross-encoder if available
-    reranker = _get_reranker()
-    if reranker and len(merged) > 1:
-        pairs = [(query, h["text"][:512]) for h in merged]
-        scores = reranker.predict(pairs)
-        for h, s in zip(merged, scores):
-            h["score"] = round(float(s), 6)
+    rerank_hits(query, merged)
 
     merged.sort(key=lambda x: x["score"], reverse=True)
     return merged[:top_k]
@@ -262,7 +215,7 @@ async def memory_query_enhanced(
     2. Query expansion: 3 reformulations, each retrieves separately
     3. Merge + dedup all results
     4. Context window: for each hit, also fetch adjacent chunks (if stored with order)
-    5. Rerank with cross-encoder
+    5. Rerank with ColBERT
     6. Compress into focused brief
 
     Falls back to basic memory_query on import/runtime errors.
@@ -306,17 +259,10 @@ async def memory_query_enhanced(
         return basic_hits if basic_hits else []
 
     # Step 3: Context window — fetch neighbors of top hits for continuity
-    # Adjacent items share a prefix in their ID (e.g., "src-abc123" chunks).
-    # This is a best-effort enhancement; skipped if IDs aren't sequential.
-    _expand_context_window(all_hits, seen_ids, scope)
+    await asyncio.to_thread(_expand_context_window, all_hits, seen_ids)
 
     # Step 4: Rerank against original query
-    reranker = _get_reranker()
-    if reranker and len(all_hits) > 1:
-        pairs = [(query, h["text"][:512]) for h in all_hits]
-        scores = reranker.predict(pairs)
-        for h, s in zip(all_hits, scores):
-            h["score"] = round(float(s), 6)
+    await asyncio.to_thread(rerank_hits, query, all_hits)
 
     all_hits.sort(key=lambda x: x["score"], reverse=True)
     top_hits = all_hits[:top_k]
@@ -337,36 +283,15 @@ async def memory_query_enhanced(
 def _expand_context_window(
     hits: list[dict[str, Any]],
     seen_ids: set[str],
-    scope: str | None,
 ) -> None:
-    """Expand hits with adjacent chunks for context continuity.
+    from src.adapters.file.memory import adjacent_chunks_across_chroma_collections
 
-    If a stored item has 'chunk_index' in metadata, fetch chunk_index ± 1
-    from the same source. This preserves surrounding context that was lost
-    during chunking.
-    """
-    mem = _get_pipeline_memory()
-    neighbors_to_fetch: list[tuple[str, int]] = []
-
-    for h in list(hits):  # iterate over copy since we may append
-        meta = h.get("metadata", {})
-        chunk_idx = meta.get("chunk_index")
-        source_id = meta.get("source_id", "")
-        if chunk_idx is None or not source_id:
-            continue
-        # Request adjacent chunks
-        for offset in (-1, 1):
-            neighbor_id = f"{source_id}_chunk_{chunk_idx + offset}"
-            if neighbor_id not in seen_ids:
-                neighbors_to_fetch.append((neighbor_id, chunk_idx + offset))
-                seen_ids.add(neighbor_id)
-
-    if not neighbors_to_fetch:
+    try:
+        collections = [_get_pipeline_memory()._collection, _get_user_memory()._collection]
+        neighbors = adjacent_chunks_across_chroma_collections(collections, hits)
+    except Exception:
         return
-
-    # Batch fetch neighbors via public API
-    neighbor_ids = [nid for nid, _ in neighbors_to_fetch]
-    fetched = mem.get_by_ids(neighbor_ids)
-    for item in fetched:
-        item["score"] = 0.0  # neighbors get zero score; reranker will re-score
-        hits.append(item)
+    for item in neighbors:
+        if item["id"] not in seen_ids:
+            hits.append({**item, "score": 0.0})
+            seen_ids.add(item["id"])

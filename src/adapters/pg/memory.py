@@ -6,30 +6,27 @@ Embedding model is the same BGE-M3 used by the file adapter.
 
 from __future__ import annotations
 
+import asyncio
 import json
-import logging
+from collections.abc import Coroutine
 from typing import Any
 
 from src.adapters.base import BaseMemory, normalize_upsert_items
-
-logger = logging.getLogger(__name__)
-
-_MODEL_NAME = "BAAI/bge-m3"
-_embedding_model = None
-
-
-def _get_embedding_model():
-    global _embedding_model
-    if _embedding_model is None:
-        from sentence_transformers import SentenceTransformer
-        logger.info("Loading embedding model %s...", _MODEL_NAME)
-        _embedding_model = SentenceTransformer(_MODEL_NAME)
-    return _embedding_model
+from src.chunk_neighbors import (
+    chunk_position, legacy_neighbor_sources, match_collection_hits, select_neighbors, structured_neighbor_ids,
+)
+from src.rag_embeddings import embed_dense as _embed
 
 
-def _embed(texts: list[str]) -> list[list[float]]:
-    model = _get_embedding_model()
-    return model.encode(texts, normalize_embeddings=True).tolist()
+def _run_sync(coro: Coroutine[Any, Any, Any]) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    raise RuntimeError(
+        "PgMemory sync methods cannot run inside an active event loop; "
+        "use the async query/upsert API instead."
+    )
 
 
 class PgMemory(BaseMemory):
@@ -129,8 +126,16 @@ class PgMemory(BaseMemory):
             for row in rows
         ]
 
+    async def document_fingerprints(self, group: str) -> list[str]:
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT metadata->>'document_fingerprint' AS fingerprint FROM memory_items "
+                "WHERE user_id=$1 AND collection=$2 AND metadata->>'document_group'=$3",
+                self._user_id, self._collection, group,
+            )
+        return [row["fingerprint"] for row in rows if row["fingerprint"]]
+
     def count(self) -> int:
-        import asyncio
         # Sync wrapper — used in non-async contexts (e.g. health endpoint)
         async def _count():
             async with self._pool.acquire() as conn:
@@ -139,27 +144,34 @@ class PgMemory(BaseMemory):
                     self._user_id, self._collection,
                 )
                 return row[0]
-        return asyncio.get_event_loop().run_until_complete(_count())
+        return _run_sync(_count())
 
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
-        import asyncio
+        return _run_sync(self._fetch_chunks(ids, []))
 
-        async def _fetch():
-            async with self._pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT id, text, metadata FROM memory_items "
-                    "WHERE user_id=$1 AND collection=$2 AND id = ANY($3)",
-                    self._user_id, self._collection, ids,
-                )
-            return [
-                {
-                    "id": row["id"],
-                    "text": row["text"],
-                    "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
-                }
-                for row in rows
-            ]
-        return asyncio.get_event_loop().run_until_complete(_fetch())
+    async def _fetch_chunks(self, ids: list[str], sources: list[str]) -> list[dict[str, Any]]:
+        if not ids and not sources:
+            return []
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT id, text, metadata FROM memory_items
+                WHERE user_id = $1 AND collection = $2
+                  AND (id = ANY($3::text[]) OR
+                       (metadata->>'kind' = 'user_import' AND metadata->>'source' = ANY($4::text[])))""",
+                self._user_id, self._collection, ids, sources,
+            )
+        return [
+            {
+                "id": row["id"],
+                "text": row["text"],
+                "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+            }
+            for row in rows
+        ]
+
+    async def get_adjacent_chunks(self, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        candidates = await self._fetch_chunks(structured_neighbor_ids(hits), legacy_neighbor_sources(hits))
+        return select_neighbors(hits, candidates)
 
 
 class DualPgMemory(BaseMemory):
@@ -171,6 +183,15 @@ class DualPgMemory(BaseMemory):
 
     async def upsert(self, items: list[dict[str, Any]]) -> None:
         await self._pipeline.upsert(items)
+
+    def embed_document_units(self, texts: list[str]) -> list[list[float]]:
+        return _embed(texts)
+
+    async def document_fingerprints(self, group: str) -> list[str]:
+        pipeline, user = await asyncio.gather(
+            self._pipeline.document_fingerprints(group), self._user.document_fingerprints(group),
+        )
+        return pipeline + user
 
     async def query(
         self,
@@ -190,6 +211,19 @@ class DualPgMemory(BaseMemory):
 
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         return self._pipeline.get_by_ids(ids)
+
+    async def get_adjacent_chunks(self, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seeds = [hit for hit in hits if hit.get("id") and chunk_position(hit) is not None]
+        if not seeds:
+            return []
+        ids = list(dict.fromkeys(hit["id"] for hit in seeds))
+        stores = (self._pipeline, self._user)
+        stored = await asyncio.gather(*(store._fetch_chunks(ids, []) for store in stores))
+        grouped = match_collection_hits(seeds, stored)
+        neighbors = await asyncio.gather(*(
+            store.get_adjacent_chunks(group) for store, group in zip(stores, grouped, strict=True)
+        ))
+        return [hit for group in neighbors for hit in group]
 
     def pipeline(self) -> PgMemory:
         return self._pipeline

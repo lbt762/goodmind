@@ -32,7 +32,7 @@ class MemoryPort(Protocol):
         """HyDE + expansion + rerank + compress retrieval pipeline.
 
         Builds on query() with LLM-assisted query reformulation and
-        cross-encoder reranking for higher precision.
+        ColBERT reranking before compression.
         """
         ...
 

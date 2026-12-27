@@ -1,279 +1,216 @@
-﻿# GoodMind
+# GoodMind
 
-鍩轰簬 LangGraph 鐨勯€氱敤澶氭ā鍨嬬爺绌剁绾裤€傞€氳繃 meta-planner 鍔ㄦ€佽鍒掔爺绌惰瑙掞紝鏍囩绯荤粺鑷姩鍖归厤鏈€浣虫ā鍨嬶紝鐢熸垚 schema 鏍￠獙鐨勭粨鏋勫寲鐮旂┒鎶ュ憡銆?
+GoodMind 是一个基于 LangGraph 的多智能体研究管线。可使用本地研究工作台，或通过 `main.py` 运行 CLI。`configure.py` 用于交互配置，`ingest.py` 用于摄取资料。
 
-## 鏍稿績鐗规€?
+第一次使用可以直接运行[离线 Agent 示例](#离线运行研究-agent-示例)。它用一份虚构的图书馆试点记录演示 Agent 何时展开原文、如何留下引用，以及研究结果如何写入工作区。
 
-- **鍔ㄦ€佽瑙掕鍒?* 鈥?meta-planner 鏍规嵁 topic 鑷姩鐢熸垚 3-6 涓爺绌惰瑙掞紝鏃犻渶纭紪鐮?
-- **鏍囩鍖归厤閫夋ā鍨?* 鈥?providers.json 澹版槑鑳藉姏鏍囩锛岀郴缁熸寜闇€姹傝嚜鍔ㄥ尮閰?- **绋嬪簭鍖?finalizer** 鈥?draft 鍐呭浠ｇ爜鐩村～ JSON锛孡LM 鍙敓鎴愮煭鍏冩暟鎹紝鏉滅粷鍐呭鍘嬬缉
-- **姝ｆ枃鍘熺敓璇佹嵁铻嶅悎** 鈥?finalizer 瀵圭己灏戞鏂囧紩鐢ㄧ殑绔犺妭鍋氬眬閮ㄩ噸鍐欙紝鎶?`[E###]` 鍐欏叆璁鸿瘉鍙ワ紝鑰屼笉鏄拷鍔犲熬娉?- **v3 鍏变韩鐘舵€?Patch** 鈥?reviewer銆乿erifier銆乫inalizer 鐩存帴鎻愪氦 `WorkspacePatch`锛岀粡 reducer 钀芥垚 artifact銆乻ection銆乪vidence_link銆乮ssue 鍜?work_item
-- **RunnableConfig 娉ㄥ叆** 鈥?鏍囧噯 LangGraph 妯″紡锛実raph 鏋勫缓涓€娆″彲澶嶇敤
-- **Send 骞惰瀹归敊** 鈥?LangGraph Send API 瀹炵幇骞惰锛屾瘡涓瑙掔嫭绔?checkpoint锛屽崟涓け璐ヤ笉褰卞搷鍏朵粬
-- **澶氬眰璐ㄩ噺闂ㄦ帶** 鈥?report 璐ㄩ噺闂?+ draft 棰勬 + verify ReAct agent + chain_check + coverage_audit
-- **缁忛獙椹卞姩浼樺寲** 鈥?璁板綍姣忔 run 缁撴灉锛岃嚜鍔ㄦ帹瀵煎姩鎬佽鍒欙紙provider 鍙潬鎬ф儵缃氥€乪vidence 闃堝€硷級
-- **鏂偣鎭㈠** 鈥?`--resume` 浠庝换鎰忛樁娈电户缁紝璺宠繃宸插畬鎴愮殑鏄傝吹 LLM 璋冪敤
+核心状态是一块共享 workspace 黑板：agent 读取同一份 `WorkspaceState`，通过 `WorkspacePatch` 写入结构化成果、章节、证据链接、问题和待办。补丁统一交给 reducer 应用，并由 workspace store 持久化。
 
-## 蹇€熷紑濮?
+## 快速开始
 
-```bash
+```powershell
 python -m venv .venv
-source .venv/Scripts/activate   # Windows Git Bash
-pip install -r requirements.txt
-cp .env.example .env            # 缂栬緫 API key
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+copy .env.example .env
 ```
 
-`.env` 蹇呭～锛堜粎 GPT 蹇呴渶锛屽叾浣欏彲閫夛級锛?
-```ini
-OPENAI_API_KEY=sk-xxx
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_CHAT_MODEL_ID=gpt-4o
+按需编辑 `.env`、`providers.json`、`prompts.yaml` 和 `project.yaml`。不要把 API key、模型凭据或本机绝对路径写进源码。
+
+运行真实研究任务时，例如使用 OpenAI，在 `.env` 填入 `OPENAI_API_KEY` 和账户可用的 `OPENAI_CHAT_MODEL_ID`。连接官方服务时保留 `OPENAI_BASE_URL` 的注释。先运行 `configure.py` 配置研究问题，再用 `main.py` 执行。模型和搜索服务可能计费。
+
+### 离线运行研究 Agent 示例
+
+使用 Python 3.12。安装上面的核心依赖后，在仓库根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -m examples.research_agent
 ```
 
+在 Linux 或 macOS 上，激活虚拟环境后运行 `python -m examples.research_agent`。
 
-鎼滅储閫傞厤鍣紙鑷冲皯閰嶄竴涓級锛?
-```ini
-BING_API_KEY=xxx          # 鎴?
-SEARCH_ENDPOINT=xxx       # 鎴栧鐢?GROK_API_KEY
+示例通过 LangGraph 调度实际的 ReAct 研究节点。固定的模型响应依次触发工作区检索、原文读取和带引用的结论提交，再从 SQLite 读取持久化结果。示例材料是虚构的图书馆试点记录，运行无需 `.env`、API 密钥、联网搜索或模型下载。要保存 Markdown，追加 `--output example-report.md`。
+
+```mermaid
+flowchart LR
+    A[任务与证据索引] --> B[检索共享工作区]
+    B --> C[按疑点展开原文]
+    C --> D[提交带来源编号的结论]
+    D --> E[写入 SQLite 工作区]
 ```
 
-### 鏂板紑鐮旂┒鏂瑰悜锛堝畬鏁存祦绋嬶級
+## 本地研究工作台
 
-```bash
-# 1. 浜や簰寮忓璇濋厤缃?鈥?閫氳繃澶氳疆瀵硅瘽鐞嗚В鐮旂┒鏂瑰悜锛岃嚜鍔ㄧ敓鎴?project.yaml
-python configure.py
-python configure.py --reset  # 浠庨浂寮€濮嬶紙瑕嗙洊鐜版湁閰嶇疆锛?
+在根目录执行以下命令。前端构建需要 Node.js 20.19+ 或 22.12+。
 
-# 2. 绉嶅瓙鐭ヨ瘑搴?鈥?浠?project.yaml 鎻愬彇鍏抽敭璇嶈嚜鍔ㄦ悳绱㈠叆搴?
-python ingest.py --seed              # 榛樿 top_k=10
-python ingest.py --seed --top-k 15   # 鏇村缁撴灉
-
-# 3. 锛堝彲閫夛級鎵嬪姩琛ュ厖棰嗗煙鐭ヨ瘑
-python ingest.py --search "鍏蜂綋璁烘枃鎴栨妧鏈叧閿瘝"
-python ingest.py --text "浠绘剰鏂囨湰鍐呭"
-python ingest.py --file notes.md
-python ingest.py --dir ./papers/
-
-# 4. 杩愯绠＄嚎
-python main.py
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-web.txt
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+.\.venv\Scripts\python.exe -m uvicorn web:app --host 127.0.0.1 --port 8765
 ```
 
-鍒囨崲鍒板凡鏈夋柟鍚戯紙澶氶」鐩敮鎸侊級锛?
-```bash
-python workspace.py list              # 鏌ョ湅鎵€鏈夐」鐩?
-python workspace.py switch <name>     # 鍒囨崲娲昏穬椤圭洰锛堣嚜鍔ㄥ垏 project.yaml + 鐭ヨ瘑搴擄級
-python workspace.py create <name>     # 鍒涘缓鏂伴」鐩?
+打开 [研究工作台](http://127.0.0.1:8765)。输入问题后即可查看阶段进度。工作台使用当前项目的模型、搜索和存储配置。完成后可查看 Markdown 目录、跳转来源、复制全文或下载报告。网页会显示最新一次运行，报告和日志保存在该运行的目录下。刷新页面可以接回当前运行，重启服务后可从运行目录打开已有报告。
+
+工作台采用 React、Vite 和 FastAPI。运行中轮询轻量状态，报告产出后单独读取 Markdown。浏览器用 Web Worker 解析正文，并延迟绘制屏幕之外的段落。
+
+前端开发时，保持上述 Python 服务运行，在另一个终端使用 `npm.cmd --prefix frontend run dev`，打开 Vite 输出的地址。
+
+## 常用命令
+
+```powershell
+# 交互生成或更新 project.yaml
+.\.venv\Scripts\python.exe configure.py
+.\.venv\Scripts\python.exe configure.py --reset
+
+# 摄取搜索、文本或文件资料
+.\.venv\Scripts\python.exe ingest.py --seed
+.\.venv\Scripts\python.exe ingest.py --search "关键词"
+.\.venv\Scripts\python.exe ingest.py --file notes.md
+.\.venv\Scripts\python.exe ingest.py --dir .\papers
+
+# 运行或恢复研究管线
+.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe main.py --resume
+.\.venv\Scripts\python.exe main.py --resume run-xxxx
 ```
 
-Prompt 妯℃澘鍦?`prompts.yaml`锛堝熀纭€璁炬柦锛夛紝鎹㈢爺绌舵柟鍚戞椂**鏃犻渶淇敼**銆傞鍩熼厤缃叏鍦?`project.yaml`銆?
+### 文档清洗与去重
 
-### 杩愯
+本地导入与网页搜索在入库前清洗正文。PDF 利用页面坐标移除重复页眉页脚和边缘页码，按栏恢复常见双栏版式，并修复跨行断词。PDF、网页和 CSV 的表格以 Markdown 保存，长表按完整数据行切块，每块重复表头和可识别的表题。网页会过滤导航、页脚、Cookie 横幅和常见版权模板，保留图注和图片替代文本。数值统一书写格式，例如将 `10ms` 写作 `10 ms`、`25℃` 写作 `25 °C`，保留原有数值。
 
-```bash
-python main.py                                              # 瀹屾暣绠＄嚎
-python main.py --resume                                     # 浠庢渶鏂?run 鐨?depth_gate 鎭㈠
-python main.py --resume run-xxx --from finalize              # 鎸囧畾 run + 璧峰鑺傜偣
+可选的图片 OCR 使用本机 `tesseract` 命令，适用于扫描 PDF、PDF 中的栅格图以及部分网页正文图片。安装 OCR 引擎并将其加入 `PATH` 后即可使用。中英文混排可将环境变量 `DOCUMENT_OCR_LANGUAGES` 设为 `chi_sim+eng`，同时安装对应语言数据。OCR 提取图中文字，例如图例和坐标轴标签。联网 PDF 仍提取前 10 页。
+
+去重在切块之前执行，使用清洗后的正文计算指纹，识别改名文件和不同 URL 的近重复内容。相近正文的数字或单位有变化时会通过近重复检查。指纹随入库记录保存，后续运行可继续使用。已有索引中的历史记录需要重新构建索引才能应用新规则。
+
+### 语义切块
+
+本地正文和网页证据使用同一切块器。Markdown 标题是明确边界，块内保留标题层级。正文先按段落组织，长段落再按句子聚合成较小的单元。切块复用检索的 BGE-M3 模型比较相邻单元的余弦相似度，检测到主题转换时允许提前切分。正文仍有 1500 字符预算，同一主题只因长度切分时才携带最多 200 字符的完整单元作为重叠。模型不可用时，依据原有结构和长度切分。网页将清洗后的原文块和来源一起入库。
+
+### 运行故障恢复
+
+CLI 默认关闭私有思维链和 thinking 专用模型，并为 provider、stage 和报告
+worker 设置总墙钟超时；单个 provider 失败会记录并尝试有限的 fallback，搜索、
+RAG 和本地向量记忆属于可选增强层。需要验证某个 endpoint 的 thinking 能力时，
+可在当前 PowerShell 会话显式设置 `MULTAGENT_ENABLE_THINKING=1` 或
+`MULTAGENT_ENABLE_PRIVATE_COT=1`。
+
+异常不会再让整个进程无提示退出：已开始的运行会保存到 `runs/`，终端输出会给出
+对应的 `--resume run-...` 命令。若项目启用了本地主资料要求（例如 routeaudit），
+先导入至少一个本地一手文件，再运行管线：
+
+```powershell
+.\.venv\Scripts\python.exe ingest.py --file .\your-primary-source.pdf
+.\.venv\Scripts\python.exe main.py
 ```
 
-鍙仮澶嶈妭鐐癸細`report_depth_gate` `memory` `deep_analysis` `draft` `self_refine` `verify` `chain_check` `reviews` `finalize` `coverage_audit` `markdown`
+质量门禁失败会保留候选结果和阻塞原因，不会把不完整报告伪装成最终方案。
 
-## Pipeline 娴佺▼
+项目切换：
 
-```
-START 鈫?meta_planner (鍔ㄦ€佽鍒?N 涓爺绌惰瑙?+ M 涓瘎瀹¤搴?
-      鈫?[Send 脳N] generate_query (姣忎釜瑙嗚鐙珛瀹炰緥, 鐙珛 checkpoint)
-      鈫?search (澶氶€傞厤鍣ㄥ苟琛屾悳绱?+ RRF 铻嶅悎)
-      鈫?url_verify (鍙揪鎬?+ 鍐呭鎻愬彇 + 鏉ユ簮鍒嗙骇 + RAG 鍏ュ簱)
-      鈫?[Send 脳N] write_report (姣忎釜瑙嗚鐙珛鎾板啓, 鍚?RAG 澧炲己妫€绱?
-      鈫?depth_gate 鈹€鈹啋 augment (钖勫急鎶ュ憡澧炲己, 鍙惊鐜?
-                    鈹斺啋 memory (璇佹嵁鍚堝苟 + RAG upsert)
-      鈫?deep_analysis (浜ゅ弶瀵规瘮 + 鐭涚浘妫€娴?+ 璇佹嵁鍒嗛厤琛?
-      鈫?draft 鈫?draft_gate 鈹€鈹啋 retry (瀛楁暟/寮曠敤/绔犺妭涓嶈揪鏍? 鏈€澶?娆?
-                            鈹斺啋 self_refine (8 鏉℃鏌ユ竻鍗?
-      鈫?verify (ReAct agent + evidence 宸ュ叿, 閫愭潯澹版槑鏍告煡)
-      鈫?chain_check (鎺ㄧ悊閾惧畬鏁存€?DAG 楠岃瘉)
-      鈫?[Send 脳M] run_review (姣忎釜璇勫瑙掑害鐙珛瀹炰緥)
-      鈫?review_sync 鈫?finalize (绋嬪簭鍖?content 濉厖 + 绔犺妭绾ц瘉鎹瀺鍚?+ LLM 鐭厓鏁版嵁)
-      鈫?coverage_audit (寮曠敤瑕嗙洊鐜?+ 姝ｆ枃鍘熺敓寮曠敤瀹¤ + NLI 鐩稿叧鎬?
-      鈫?markdown 鈫?END
+```powershell
+.\.venv\Scripts\python.exe workspace.py list
+.\.venv\Scripts\python.exe workspace.py create <name>
+.\.venv\Scripts\python.exe workspace.py switch <name>
 ```
 
-Send 骞惰锛氭煇涓瑙掑け璐ュ彧闇€閲嶈瘯璇ュ疄渚嬨€俤raft_gate 棰勬涓嶅悎鏍艰嚜鍔ㄦ墦鍥炰慨琛ワ紙闄勫け璐ュ師鍥狅級锛屼笉娴垂 self_refine token銆傛瘡娆?run 缁撴潫鍚庤嚜鍔?trace 鍒嗘瀽锛屽姣斿巻鍙插潎鍊艰緭鍑烘敼杩涘缓璁€?
-## v3 鍏变韩鐘舵€佹灦鏋?
-v3 鐨勬牳蹇冪姸鎬佷笉鍐嶄緷璧栨棫寮?`legacy` 瀛楀吀涓茶浼犻€掋€俙WorkspaceState` 鏄竴鍧楀叡浜粦鏉匡紝鍖呭惈 `queries`銆乣artifacts`銆乣sections`銆乣evidence_links`銆乣issues`銆乣work_items` 鍜?`patch_history`銆傝繍琛屾椂浼氫粠鍘熺敓 workspace 娲剧敓鏃?prompt 闇€瑕佺殑鎵佸钩杈撳叆锛屼絾涓嶄細鍐嶆妸 `legacy` 浣滀负鐘舵€佸瓧娈典繚瀛樸€?
-`reviewer` 浼氭妸姣忎釜璇勫瑙掑害鍐欐垚涓€绛?review artifact锛屽苟鍦ㄥ彂鐜?evidence/completeness/risk 闂鏃跺垱寤?issue 涓?rewrite work item銆俙verifier` 浼氭妸鏍告煡鎶ュ憡鍐欐垚 verification artifact锛屽苟鎶?unsupported銆乸artial銆亀eak 绛夋牳鏌ョ粨璁鸿浆鎴?workspace issue銆俙finalizer` 浼氭妸 `final_plan` 鍐欐垚 final_plan artifact銆佺珷鑺?section銆佹鏂囧師鐢?evidence_link锛涚己灏戞鏂?`[E###]` 鐨勭珷鑺備細鐢熸垚 blocker issue锛岃€屼笉鏄潬 `key_findings` 鎴栧熬娉ㄩ€氳繃銆?
-鎵€鏈?patch 閮界敱 `src/workspace_reducer.py` 缁熶竴搴旂敤銆俽educer 鍋?revision 妫€鏌ャ€佸啿绐?issue 鍒涘缓鍜?patch history 璁板綍锛沗src/graph.py` 璐熻矗浠?agent 杩斿洖涓墺绂诲唴閮?`_workspace_patches` 瀛楁锛屾妸鑺傜偣杈撳嚭鎶曞奖涓哄師鐢?patch锛屽苟閫氳繃浜嬪姟鍨?workspace store 钀藉埌鍏变韩鐘舵€佸悗閲嶇畻璐ㄩ噺蹇収銆?
-## Provider 鑳藉姏鍖归厤绯荤粺
+## 架构概览
 
-`providers.json` 瀹氫箟妯″瀷鍙婂叾 8 缁磋兘鍔涜瘎鍒嗭紙0-100锛夛細
+- `main.py`：CLI 管线入口，创建 container、logger、初始 workspace，并流式执行 LangGraph。
+- `src/graph.py`：只负责图编排、节点连接和兼容别名。
+- `src/orchestration/registry.py`：声明扁平 stage 规格，减少重复节点包装代码。
+- `src/orchestration/runner.py`：把旧式 flat node 包成 workspace node。
+- `src/workspace/state.py`：定义 `WorkspaceState`、`WorkspacePatch` 和初始状态。
+- `src/workspace/reducer.py`：统一应用 workspace patch，处理 revision、冲突和 patch history。
+- `src/workspace/commit.py`：提交 agent 输出，管理 session、持久化、质量快照和写入 trace。
+- `src/workspace/runtime.py`：workspace 到旧式节点输入的投影，以及 flat update 到 patch 的转换。
+- `src/workspace/adapters.py`：兼容旧 `_workspace_patches` 和新 `patches` agent 返回协议。
+- `src/workspace/blackboard.py`：workspace session、读写预算和黑板读写 API。
+- `src/container.py`：根据 `STORAGE_BACKEND` 选择 file 或 PostgreSQL adapter。
 
-```json
-{
-  "models": {
-    "gpt": {"backend": "openai", "context_window": 128000},
-    "claude": {"backend": "anthropic", "context_window": 200000},
-    "gemini": {"backend": "openai", "context_window": 1000000}
-  },
-  "capability_rankings": {
-    "reasoning": [
-      {"model": "claude_thinking", "score": 98},
-      {"model": "claude", "score": 95},
-      {"model": "gpt", "score": 90}
-    ],
-    "structured_output": [{"model": "gpt", "score": 95}],
-    "speed": [{"model": "gpt_nano", "score": 100}],
-    "long_context": [{"model": "gemini", "score": 100}],
-    "creativity": [{"model": "claude", "score": 95}],
-    "cost_efficiency": [{"model": "gpt_nano", "score": 100}],
-    "realtime": [{"model": "grok", "score": 100}],
-    "grounding": [{"model": "gemini_search", "score": 100}]
-  },
-  "stage_requirements": {
-    "meta_planner": {"reasoning": 0.7, "structured_output": 0.2, "creativity": 0.1},
-    "verify": {"reasoning": 0.5, "structured_output": 0.4, "speed": 0.1}
-  }
-}
+agent 代码在 `src/agents/`，图节点在 `src/nodes/`，搜索、RAG、证据工具在 `src/tools/`，持久化端口在 `src/ports/`，具体 adapter 在 `src/adapters/`。
+
+## Workspace 黑板
+
+黑板不是 UI 组件，而是运行时共享状态。它包含：
+
+- `queries`：研究问题和搜索意图。
+- `artifacts`：报告、草稿、评审、验证结果、最终方案等成果。
+- `sections`：最终文档章节。
+- `evidence_links`：正文论证和证据的结构化链接。
+- `issues`：证据缺口、验证失败、覆盖不足等问题。
+- `work_items`：controller 可调度的后续工作。
+- `patch_history`：当前快照携带的最近 64 条补丁结果。完整写入事件仍在工作区事件表。
+
+新 agent 推荐直接返回：
+
+```python
+{"patches": [workspace_patch]}
 ```
 
-**8 缁磋兘鍔涙寚鏍?*锛?
-- `reasoning` 鈥?娣卞害鎺ㄧ悊銆侀€昏緫閾俱€佺煕鐩炬娴?
-- `structured_output` 鈥?JSON schema 閬靛畧銆佹牸寮忕ǔ瀹氭€?
-- `speed` 鈥?鍝嶅簲閫熷害銆佸悶鍚愰噺
-- `long_context` 鈥?闀挎枃鏈鐞嗚兘鍔?
-- `creativity` 鈥?缁煎悎鍒涙柊銆佽瑙掑鏍锋€?
-- `cost_efficiency` 鈥?鎬т环姣?
-- `realtime` 鈥?瀹炴椂淇℃伅鑾峰彇鑳藉姏
-- `grounding` 鈥?浜嬪疄鍑嗙‘鎬с€佸紩鐢ㄨ川閲?
+旧代码仍可返回 `_workspace_patches`，但新功能应使用 `patches`。
 
-**鑷姩鍖归厤閫昏緫**锛?
-1. 姣忎釜 stage 澹版槑闇€姹傛潈閲嶏紙濡?verify: reasoning 0.5 + structured_output 0.4锛?
-2. 绯荤粺璁＄畻姣忎釜妯″瀷鐨勫姞鏉冨緱鍒嗭細`score = 危(capability_score 脳 weight)`
-3. 鑷姩閫夋嫨寰楀垎鏈€楂樼殑鍙敤妯″瀷
-4. meta_planner 鍙负姣忎釜瑙嗚鎸囧畾涓嶅悓闇€姹傦紝绯荤粺鑷姩鍒嗛厤鏈€浼樻ā鍨?
+### 研究 Agent 的 ReAct 模式
 
-**鍔ㄦ€佸彲闈犳€ц皟鏁?*锛?
-- 姣忔杩愯璁板綍妯″瀷鎴愬姛/澶辫触
-- 杩炵画澶辫触 鈫?涓存椂闄嶄綆鍙潬鎬ф潈閲?
-- 缃戠粶鎭㈠鍚庢墜鍔ㄩ噸缃細淇敼 `providers.json` 涓殑 `_reliability` 瀛楁
+新 CLI 运行默认启用 ReAct 研究。Controller 派发任务后，研究 Agent 按需查黑板、检索和读取原文，提交结果后交回质量门。`research_react.enabled: false` 可在项目配置中切回原有阶段，`allow_public_network: false` 可关闭研究任务的公网工具。 [接入设计与预算配置](docs/RESEARCH_REACT_DESIGN.md)
 
-## 鎺ㄧ悊閾句笌寮曠敤骞宠　
+用 `python scripts/archive_workspace_run.py <run_id>` 预览已完成运行的中间检查点归档。`--apply` 生成并校验压缩包，`--prune` 与 `--apply` 一起使用时移除已核验备份的中间文件。`--minimum-days` 可限定只处理指定天数前的文件。
 
-draft 闃舵寮哄埗瑕佹眰**鎺ㄧ悊閾句笌寮曠敤鐨勫钩琛?*锛?
-- **寮曠敤瑕佹眰**锛氭瘡鑺?鈮? 涓?[E###]锛屽叏鏂?鈮?5 涓敮涓€寮曠敤
-- **鎺ㄧ悊瑕佹眰**锛氭瘡 3 涓紩鐢ㄥ繀椤诲寘鍚?鈮? 涓帹鐞嗛摼
-- **姝ｆ枃鍘熺敓寮曠敤瑕佹眰**锛氭渶缁堜富绔犺妭蹇呴』鍦?`final_plan.sections[].content` 鐨勬鏂囪璇佸彞涓嚜鐒跺嚭鐜?`[E###]`
-- **鎺ㄧ悊閾剧被鍨?*锛?  - 浜ゅ弶寮曠敤锛?[E001] 鏄剧ず X锛岃€?[E005] 璇佹槑 Y锛岃〃鏄?Z..."
-  - 鍥犳灉鎺ㄦ柇锛?鍥犱负 [E012] 纭珛 A锛屼笖 [E018] 鏄剧ず B 瀵艰嚧 C锛屽彲鎺ㄦ柇..."
-  - 瀵规瘮缁煎悎锛?瀵规瘮 [E003] 鐨勬柟娉曚笌 [E009] 鐨勭粨鏋滐紝鎻ず..."
-  - 鐭涚浘璋冨拰锛?铏界劧 [E007] 澹扮О X锛屼絾 [E015] 鎻愪緵鍙嶈瘉锛屽彲閫氳繃...璋冨拰"
+## 存储后端
 
-**璐ㄩ噺鏍囧噯**锛?0 涓紩鐢ㄦ棤鎺ㄧ悊 < 5 涓紩鐢ㄦ湁娣卞害缁煎悎
+默认 file 后端会使用本地文件、SQLite 和 ChromaDB：
 
-## 姝ｆ枃鍘熺敓璇佹嵁寮曠敤
-
-`final_plan.sections[].key_findings` 浠嶄繚鐣欎负缁撴瀯鍖栨憳瑕佸拰绱㈠紩锛屼絾涓嶅啀浣滀负绔犺妭姝ｆ枃璇佹嵁閫氳繃鏉′欢銆傛渶缁堢珷鑺傜殑璇佹嵁寮曠敤蹇呴』鍐欏叆 `content` 鐨勮嚜鐒惰璇佸彞锛屼緥濡傗€滅敱浜庢煇鏉ユ簮鏄剧ず浜嗗叧閿害鏉燂紝鍥犳璇ユ柟妗堝簲浼樺厛閲囩敤淇濆畧璺緞 [E012]鈥濄€?
-finalizer 浼氫负缂哄皯姝ｆ枃寮曠敤鎴栧紩鐢ㄨ繃寮辩殑绔犺妭鏋勫缓鍊欓€夎瘉鎹寘锛岀粨鍚?evidence_table銆乨eep_analysis銆乸erspective reports銆乺eview 鎵硅瘎鐐瑰仛涓€娆＄珷鑺傜骇灞€閮ㄩ噸鍐欍€傞噸鍐欏彧鏀圭珷鑺傛鏂囷紝涓嶆敼鏍囬鍜岀珷鑺傛剰鍥撅紱濡傛灉閲嶅啓澶辫触锛岀郴缁熶繚鐣欏師绔犺妭骞惰 `coverage_audit` 鏆撮湶 blocker锛岃€屼笉鏄拷鍔?`Section evidence:` 灏炬敞浼€氳繃銆?
-`coverage_audit.final_plan_section_quality` 浼氬尯鍒嗭細
-
-- `native_content_citation_count`锛氭鏂?`content` 涓殑鍘熺敓 `[E###]` 寮曠敤
-- `summary_citation_count`锛歚key_findings`銆乣Section evidence:` 绛夋憳瑕佹垨鍚庤ˉ寮曠敤
-- `auto_only_section_count`锛氬彧鏈夋憳瑕?鍚庤ˉ寮曠敤銆佹病鏈夋鏂囧師鐢熷紩鐢ㄧ殑绔犺妭鏁?
-姣忎釜鏈€缁堢珷鑺傝嚦灏戦渶瑕?1 涓鏂囧師鐢?`[E###]`锛?00 瀛椾互涓婄珷鑺傜洰鏍囪嚦灏?2 涓€備綆浜庣洰鏍囦細璁板綍 warning锛屽畬鍏ㄧ己灏戞鏂囧師鐢熷紩鐢ㄤ細闃绘鏀舵暃銆?
-## 瑙嗚瑙勫垝鍘熷垯
-
-meta_planner 閬靛惊**鐙珛鎬?+ 瑕嗙洊闈?*鍙岄噸绾︽潫锛?
-
-**鐙珛鎬?*锛?
-- 瑙嗚闂存悳绱㈠叧閿瘝閲嶅彔 <30%
-- 閬垮厤寮曠敤鐩稿悓璁烘枃闆?
-- 姣忎釜瑙嗚鑷寘鍚紝涓嶄緷璧栧叾浠栬瑙掔粨鏋?
-
-**瑕嗙洊闈?*锛?
-- 瑕嗙洊涓婚鐨?*瀹為檯瀛樺湪涓旈噸瑕?*鐨勭淮搴?
-- 涓嶅己琛屽鐢ㄩ€氱敤鍒嗙被锛堢悊璁?瀹炶返銆佸鏈?宸ヤ笟锛?
-- 鍙垱寤鸿兘閫氳繃缃戠粶鎼滅储鎵惧埌瓒冲璇佹嵁鐨勮瑙?
-- 瑙勫垝鍓嶈嚜闂細"璇诲畬鎵€鏈夋姤鍛婅兘鍚︾悊瑙ｅ叧閿柟闈紵"
-
-## 鍏抽敭鏂囦欢
-
-| 鏂囦欢 | 鑱岃矗 |
-|------|------|
-| `providers.json` | 妯″瀷瀹氫箟 + 8 缁磋兘鍔涜瘎鍒?+ stage 闇€姹傛潈閲?|
-| `project.yaml` | 鐮旂┒棰嗗煙閰嶇疆锛坱opic, constraints, roles, specs锛?|
-| `prompts.yaml` | 鎵€鏈?prompt 妯℃澘锛堝熀纭€璁炬柦锛屾崲鏂瑰悜涓嶇敤鏀癸級 |
-| `src/graph.py` | StateGraph + Send fan-out + WorkspacePatch 搴旂敤妗ユ帴 |
-| `src/workspace_state.py` | v3 鍏变韩榛戞澘 schema锛歛rtifact銆乻ection銆乪vidence_link銆乮ssue銆亀ork_item銆乸atch history |
-| `src/workspace_reducer.py` | `WorkspacePatch` reducer锛歳evision 妫€鏌ャ€佸啿绐?issue銆佸璁¤建杩?|
-| `src/workspace_patches.py` | reviewer/verifier/finalizer 杈撳嚭鍒?`WorkspacePatch` 鐨勬瀯閫犲櫒 |
-| `src/models.py` | Pydantic v2 杈撳嚭 schema锛坄ResearchPlan`锛?|
-| `src/agents/meta_planner.py` | 鍔ㄦ€佽瑙掕鍒?+ 鏍囩闇€姹傚０鏄?|
-| `src/agents/researcher.py` | Send worker: `generate_query_node` + `write_report_node`锛堝崟瑙嗚锛?|
-| `src/agents/finalizer.py` | 绋嬪簭鍖?draft鈫扟SON + 绔犺妭绾ф鏂囪瘉鎹瀺鍚?+ LLM 鐭厓鏁版嵁 |
-| `src/agents/providers.py` | ProviderRegistry + 鏍囩鍖归厤锛堝惈缁忛獙鍙潬鎬ф儵缃氾級 |
-| `src/agents/verifier.py` | ReAct agent + evidence 宸ュ叿閫愭潯鏍告煡 |
-| `src/nodes/draft_gate.py` | draft 绋嬪簭鍖栭妫€锛堝瓧鏁?寮曠敤/绔犺妭锛夛紝涓嶅悎鏍兼墦鍥炰慨琛?|
-| `src/nodes/coverage_audit.py` | evidence 鍒╃敤鐜囥€佸紩鐢ㄧ浉鍏虫€с€乫inal_plan 绔犺妭姝ｆ枃寮曠敤瀹¤ |
-| `src/experience.py` | 缁忛獙瀛樺偍 + trace 鍒嗘瀽 + 鍔ㄦ€佽鍒欐帹瀵?|
-| `src/policy.py` | 绛栫暐杩愯鏃讹細纭鍒?/ 杞鍒?/ 缁忛獙鍔ㄦ€佽鍒?|
-| `src/context.py` | 涓婁笅鏂囬绠楃鐞嗭紙token 浼扮畻 + evidence 瑁佸壀锛?|
-| `src/tools/` | Agent 宸ュ叿锛歴earch_web, query_rag, verify_url, evidence 鏌ヨ |
-
-## RAG 澧炲己
-
-Pipeline 鍐呯疆 5 灞?RAG 澧炲己锛屾瘡娆℃绱㈣嚜鍔ㄦ墽琛屽畬鏁存祦绋嬶細
-
-```
-query 鈫?HyDE(鐢熸垚浼瓟妗堟枃妗? + expand(5涓彉浣?  鈫?骞惰锛?涓猺ound trip
-      鈫?澶氳矾妫€绱㈠悎骞跺幓閲?
-      鈫?context window(鍙栫浉閭?chunk 淇濈暀涓婁笅鏂?
-      鈫?cross-encoder rerank
-      鈫?GPT compress 涓鸿仛鐒︽憳瑕?
+```powershell
+$env:STORAGE_BACKEND = "file"
 ```
 
-| 灞?| 鍔熻兘 | 瑙﹀彂鏃舵満 |
-|----|------|---------|
-| 瀛樺叆鎽樿 | 闀挎枃鏈?GPT 鍘嬬缉涓哄瘑闆嗘憳瑕佸悗鍏ュ簱锛?00 璇嶏級 | url_verify / memory / ingest |
-| HyDE | 鐢熸垚鍋囪绛旀娈佃惤锛?00-400 璇嶏級锛岀敤鍏?embedding 妫€绱?| report / memory |
-| 鏌ヨ鎵╁睍 | 鍗曟潯 query 鈫?5 涓瑙掑害鍙樹綋 鈫?鍒嗗埆妫€绱?| report / memory |
-| 涓婁笅鏂囧寮?| 鍛戒腑 chunk 鍓嶅悗鐩搁偦鍧椾竴璧疯繑鍥烇紝淇濈暀璁鸿瘉杩炶疮鎬?| report / memory |
-| 缁撴灉鍘嬬缉 | 澶氭潯 hits 鈫?GPT 鍚堝苟涓鸿仛鐒︽憳瑕侊紙800 璇嶏級 | report / memory |
+本地增强检索融合稠密向量、BM25 和 BGE-M3 稀疏向量，再由 ColBERT 重排。派生索引会自动补建，也可以用 `python ingest.py --index-hybrid` 为当前项目一次性建好。
 
-**浼樺寲閰嶇疆**锛堥拡瀵?GPT-5.4-nano 绛夊揩閫熸ā鍨嬶級锛?
-- Chunk 澶у皬锛?500 瀛楃锛坥verlap 200锛?
-- 骞跺彂搴︼細20 涓苟琛屾憳瑕佷换鍔?
-- 杈撳嚭闀垮害锛氭憳瑕?500 璇嶃€丠yDE 300-400 璇嶃€佸帇缂?800 璇?
+PostgreSQL 后端用于多用户和 pgvector 场景：
 
-鐭ヨ瘑搴撶鐞嗭細
-```bash
-python ingest.py --seed                    # 浠?project.yaml 鑷姩鎻愬彇绉嶅瓙鏌ヨ
-python ingest.py --search "鍏抽敭璇?          # 鎼滅储瀵煎叆
-python ingest.py --text "浠绘剰鏂囨湰"          # 鎵嬪姩瀵煎叆
-python ingest.py --query "鏌ヨ" --top-k 5  # 妫€绱㈡祴璇?
-python ingest.py --stats                   # 缁熻
+```powershell
+$env:STORAGE_BACKEND = "pg"
 ```
 
-## License
+异步运行时应使用 `await src.container.build_async(user_id)` 构建 container；同步 `build()` 只适合没有运行中 event loop 的代码路径。
 
-MIT
+## 测试
 
-## Repository layout
+安装核心依赖后，从仓库根目录运行与 CI 一致的离线检查：
 
-```text
-.
-|-- main.py                 # Pipeline CLI entrypoint
-|-- configure.py            # project.yaml configuration assistant
-|-- ingest.py               # Search/text/file ingestion CLI
-|-- workspace.py            # Project switching CLI
-|-- src/                    # Application package
-|   |-- agents/             # Agent stage implementations
-|   |-- nodes/              # Graph helper nodes and gates
-|   |-- adapters/           # File/Postgres persistence adapters
-|   |-- ports/              # Persistence interfaces
-|   |-- search/             # Search adapter and reranking code
-|   `-- tools/              # Search/RAG/evidence tools
-|-- tests/                  # Script-style smoke and integration tests
-|-- docs/                   # Audit, design, and explanatory notes
-|-- scripts/                # Maintenance helper scripts
-|-- data/                   # Local RAG/search data, generated
-|-- projects/               # Per-project run state, generated
-`-- project.yaml            # Active project configuration
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-web.txt -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m pytest -q
 ```
+
+联网搜索检查依赖本地搜索配置，可单独运行 `python tests/test_search.py`。测试和提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 复跑检索评测
+
+公开评测包含 12 个原创虚构片段和 4 条中英文标注查询。运行时在临时目录建索引，比较纯向量、混合召回及两种 ColBERT 重排组合。首次需要缓存 BGE-M3 权重和两种检索头，模型文件不会随仓库分发。
+
+```powershell
+.\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-m3')"
+.\.venv\Scripts\python.exe tests/benchmark_rag.py --public-example
+```
+
+评测输出为 `data/evaluations/public-example-rag-hybrid.json`，含每条查询的排序、召回率与 nDCG，以及模型版本和语料哈希。这组小样本用于验证评测流程。
+
+## 运行数据
+
+以下内容是本地运行态，通常不提交：
+
+- `data/`
+- `projects/`
+- `runs/`
+- `.tmp-test-*`
+- `workspace.json`
+- `experience.json`
+- `final_plan.md`
+- `final_plan.json`
+
+提交前请检查 `git status --short`，确保只包含源码、测试和文档改动。
+
+## 许可证
+
+GoodMind 代码和随仓库提供的原创示例采用 [MIT 许可证](LICENSE)。发布候选包的构建与验收见 [RELEASE.md](RELEASE.md)。

@@ -13,8 +13,7 @@ from typing import Any
 
 from src.error_handling import safe_read_text, safe_write_text
 from src.ports.run_store import RunRecord
-
-_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+from src.workspace.paths import PROJECT_ROOT, user_run_log_dir
 
 
 def _resolve_base_dir(user_id: str) -> Path:
@@ -23,26 +22,7 @@ def _resolve_base_dir(user_id: str) -> Path:
     user_id="default" uses the legacy root-level runs/ path so existing
     run artifacts remain accessible without migration.
     """
-    import os
-    env_dir = os.getenv("RUN_LOG_DIR")
-    if env_dir:
-        base = Path(env_dir)
-    else:
-        import json as _json
-        state_file = _PROJECT_ROOT / "workspace.json"
-        if state_file.exists():
-            state = _json.loads(state_file.read_text(encoding="utf-8"))
-            active = state.get("active")
-            if active:
-                base = _PROJECT_ROOT / "projects" / active / "runs"
-            else:
-                base = _PROJECT_ROOT / "runs"
-        else:
-            base = _PROJECT_ROOT / "runs"
-
-    if user_id == "default":
-        return base
-    return base / user_id
+    return user_run_log_dir(user_id, root=PROJECT_ROOT)
 
 
 class FileRunStore:

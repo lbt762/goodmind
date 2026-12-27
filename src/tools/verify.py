@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import re
+import asyncio
 
 from langchain_core.tools import tool
 
 from src.security import is_safe_url
-
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 @tool
@@ -19,7 +17,14 @@ async def verify_url(url: str) -> str:
     relevant content. Returns HTTP status, content excerpt, and source tier.
     """
     import httpx
-    from src.agents.url_verify import _classify_source
+    from src.agents.url_verify import (
+        MAX_DOWNLOAD_BYTES,
+        _classify_source,
+        _extract_html_text,
+        _extract_pdf_text,
+        _is_pdf,
+    )
+    from src.document_text import clean_document_text
 
     if not url or not url.startswith("http"):
         return f"Invalid URL: {url}"
@@ -39,16 +44,20 @@ async def verify_url(url: str) -> str:
             reachable = 200 <= status < 400
 
             excerpt = ""
-            if reachable and resp.headers.get("content-type", "").startswith("text"):
-                # Strip HTML tags for a rough text excerpt
-                clean = _HTML_TAG_RE.sub(" ", resp.text[:2000])
-                excerpt = " ".join(clean.split())[:500]
+            if reachable:
+                content_type = resp.headers.get("content-type", "").lower()
+                if _is_pdf(resp):
+                    excerpt = await asyncio.to_thread(_extract_pdf_text, resp.content[:MAX_DOWNLOAD_BYTES]) or ""
+                elif content_type.startswith("text/html"):
+                    excerpt = await asyncio.to_thread(_extract_html_text, resp.text[:MAX_DOWNLOAD_BYTES])
+                elif content_type.startswith("text/"):
+                    excerpt = clean_document_text(resp.text[:2000])
 
             return (
                 f"URL: {url}\n"
                 f"Status: {status} ({'REACHABLE' if reachable else 'UNREACHABLE'})\n"
                 f"Source tier: {tier}\n"
-                f"Content excerpt: {excerpt or '(no text content)'}"
+                f"Content excerpt: {excerpt[:500].strip() or '(no text content)'}"
             )
     except Exception as e:
         return f"URL: {url}\nStatus: FAILED ({type(e).__name__}: {e})\nSource tier: {tier}"

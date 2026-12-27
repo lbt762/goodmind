@@ -6,32 +6,26 @@ import asyncio
 import uuid
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from src.cot import contains_private_cot, scrub_private_cot
+from src.cot import contains_private_cot
 from src.evidence_highlight import scrub_highlight_tags
 from src.utils import json_safe
 from src.workspace.blackboard import DEFAULT_SESSION_MAX_READS, DEFAULT_SESSION_MAX_WRITES
 from src.workspace.reducer import apply_workspace_patch
+from src.workspace.store_common import (
+    FINAL_SESSION_STATUSES as _FINAL_SESSION_STATUSES,
+    decode_session_memory as _decode_session_memory,
+    memory_after_patch as _memory_after_patch,
+    merge_patch_update as _merge_patch_update,
+    merge_session_memory as _merge_session_memory,
+    normalize_session_memory as _normalize_session_memory,
+    snapshot_for_storage,
+)
 from src.workspace.state import PatchResult, WorkspacePatch, WorkspaceState
-
-_ACTIVE_SESSION_STATUSES = {"active"}
-_FINAL_SESSION_STATUSES = {"completed", "failed", "cancelled"}
-_SESSION_MEMORY_KEYS = {
-    "current_goal",
-    "observations",
-    "decisions",
-    "changes_made",
-    "open_questions",
-    "next_intent",
-}
-
-
-def _scrub_workspace_value(value: Any) -> tuple[Any, list[str]]:
-    clean, warnings = scrub_private_cot(value)
-    clean, highlight_warnings = scrub_highlight_tags(clean)
-    return clean, [*warnings, *highlight_warnings]
 
 
 class SQLiteWorkspaceStore:
@@ -42,10 +36,11 @@ class SQLiteWorkspaceStore:
         self._lock = asyncio.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -133,8 +128,7 @@ class SQLiteWorkspaceStore:
     ) -> None:
         async with self._lock:
             with self._connect() as conn:
-                snapshot, _warnings = _scrub_workspace_value(dict(workspace))
-                snapshot = json_safe(snapshot)
+                snapshot = snapshot_for_storage(workspace)
                 snapshot["version"] = int(snapshot.get("version", 0) or 0)
                 conn.execute(
                     "DELETE FROM workspace_events WHERE run_id = ?",
@@ -159,6 +153,41 @@ class SQLiteWorkspaceStore:
                     ),
                 )
 
+    async def resume_run(self, run_id: str, user_id: str, workspace: WorkspaceState) -> int:
+        snapshot = snapshot_for_storage(workspace)
+        version = int(snapshot.get("version", 0) or 0)
+        status = snapshot.get("run", {}).get("status", "running")
+        async with self._lock:
+            with self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    "SELECT user_id, version FROM workspace_runs WHERE run_id = ?", (run_id,),
+                ).fetchone()
+                if existing is not None:
+                    if existing["user_id"] != user_id:
+                        raise PermissionError("Workspace run belongs to another user")
+                    version = max(version, int(existing["version"])) + 1
+                snapshot["version"] = version
+                conn.execute(
+                    """
+                    INSERT INTO workspace_runs (run_id, user_id, version, snapshot, status)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET version = excluded.version,
+                        snapshot = excluded.snapshot, status = excluded.status,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (run_id, user_id, version, json.dumps(snapshot, ensure_ascii=False), status),
+                )
+                conn.execute(
+                    """
+                    UPDATE workspace_sessions SET status = 'cancelled',
+                        ended_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                    WHERE run_id = ? AND status = 'active'
+                    """,
+                    (run_id,),
+                )
+        return version
+
     async def update_snapshot(
         self,
         run_id: str,
@@ -174,8 +203,7 @@ class SQLiteWorkspaceStore:
                 ).fetchone()
                 if row is None:
                     raise KeyError(f"workspace run not found: {run_id}")
-                snapshot, _warnings = _scrub_workspace_value(dict(workspace))
-                snapshot = json_safe(snapshot)
+                snapshot = snapshot_for_storage(workspace)
                 version = int(snapshot.get("version", row["version"]) or row["version"])
                 snapshot["version"] = version
                 conn.execute(
@@ -682,119 +710,6 @@ class SQLiteWorkspaceStore:
             }
             for row in rows
         ]
-
-
-def _merge_patch_update(
-    workspace: WorkspaceState,
-    update: dict[str, Any],
-) -> WorkspaceState:
-    merged: WorkspaceState = {**workspace, **update}  # type: ignore[assignment]
-    if "patch_history" in update:
-        merged["patch_history"] = [
-            *(workspace.get("patch_history", []) or []),
-            *(update.get("patch_history", []) or []),
-        ]
-    return merged
-
-
-def _decode_session_memory(raw: Any, *, task_brief: str = "") -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return _normalize_session_memory(raw, task_brief=task_brief)
-    try:
-        parsed = json.loads(raw or "{}")
-    except Exception:
-        parsed = {}
-    return _normalize_session_memory(parsed if isinstance(parsed, dict) else {}, task_brief=task_brief)
-
-
-def _normalize_session_memory(
-    memory: dict[str, Any] | None,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = dict(memory or {})
-    normalized = {
-        "current_goal": str(memory.get("current_goal") or task_brief or ""),
-        "observations": _string_list(memory.get("observations")),
-        "decisions": _string_list(memory.get("decisions")),
-        "changes_made": _string_list(memory.get("changes_made")),
-        "open_questions": _string_list(memory.get("open_questions")),
-        "next_intent": str(memory.get("next_intent") or ""),
-    }
-    for key, value in memory.items():
-        if key not in normalized:
-            normalized[key] = value
-    return normalized
-
-
-def _merge_session_memory(
-    current: dict[str, Any] | None,
-    update: dict[str, Any] | None,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = _normalize_session_memory(current, task_brief=task_brief)
-    update = dict(update or {})
-    for key in ("current_goal", "next_intent"):
-        if key in update and update[key] is not None:
-            memory[key] = str(update[key])
-    for key in ("observations", "decisions", "changes_made", "open_questions"):
-        if key in update:
-            memory[key] = _append_unique(memory.get(key, []), _string_list(update[key]))[-20:]
-    for key, value in update.items():
-        if key not in _SESSION_MEMORY_KEYS:
-            memory[key] = value
-    return memory
-
-
-def _memory_after_patch(
-    current: dict[str, Any] | None,
-    patch: WorkspacePatch,
-    result: PatchResult,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = _merge_session_memory(
-        current,
-        patch.get("session_update") if isinstance(patch.get("session_update"), dict) else {},
-        task_brief=task_brief,
-    )
-    if result.get("applied_ops"):
-        summary = (
-            f"{patch.get('patch_id', '') or 'patch'} applied "
-            f"{len(result.get('applied_ops', []) or [])} ops"
-        )
-        memory["changes_made"] = _append_unique(memory.get("changes_made", []), [summary])[-20:]
-    if result.get("rejected_ops"):
-        memory["open_questions"] = _append_unique(
-            memory.get("open_questions", []),
-            [
-                str(item.get("reason") or item)
-                for item in result.get("rejected_ops", []) or []
-                if isinstance(item, dict)
-            ],
-        )[-20:]
-    if not memory.get("next_intent"):
-        memory["next_intent"] = "Read the latest workspace state and continue from the last committed change."
-    return memory
-
-
-def _string_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value] if value else []
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item)]
-    return [str(value)]
-
-
-def _append_unique(existing: Any, new_items: list[str]) -> list[str]:
-    items = _string_list(existing)
-    for item in new_items:
-        if item and item not in items:
-            items.append(item)
-    return items
 
 
 def _session_from_row(row: sqlite3.Row | None) -> dict[str, Any]:

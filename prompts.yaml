@@ -426,23 +426,22 @@ prompts:
 
     Write a comprehensive research report draft on the topic above.
     Your report should be a deep, expert-level analysis — not a surface-level overview.
-    TARGET LENGTH: 5000+ words. Each major section should be 800+ words of analysis.
-    Short, bullet-point-heavy drafts produce poor final reports — write in detailed prose.
+    Set length from the user's requested scope and the amount of directly supporting evidence.
+    A small set of short source records calls for a concise report. Give each supported
+    finding enough space for its method, scope and limitations. Leave missing facts as open questions.
 
     CRITICAL — DEPTH PRESERVATION RULE:
     The perspective reports above contain deep specialized analysis. Your job is to
-    INTEGRATE them into a coherent structure while PRESERVING their depth. Do NOT
-    compress, summarize, or "overview-ify" the reports. If a report spends 500 words
-    analyzing a specific algorithm's trade-offs, your draft should preserve that depth
-    (rewrite for flow, but keep the specifics). Think of yourself as an EDITOR
-    assembling chapters, not an AUTHOR rewriting from scratch.
+    Integrate findings whose evidence can support their detail. Preserve relevant mechanisms,
+    trade-offs and caveats. Treat perspective reports and deep analysis as leads to check
+    against the source text. A report's interpretation does not become a sourced finding.
 
     CROSS-PERSPECTIVE INSIGHTS — THE HIGHEST-VALUE CONTENT:
     The deep analysis above contains a "Cross-Perspective Insights" section with findings
     that emerge ONLY from combining multiple perspectives. These are the most valuable
     parts of the entire research — they represent understanding that no single expert
     could produce alone. You MUST:
-    - Weave each cross-perspective insight into the relevant section of your draft
+    - Include supported cross-perspective insights in the relevant section
     - Give these insights prominent placement (not buried in footnotes)
     - Use them to structure your argument: they reveal hidden couplings, shared
       bottlenecks, and sequencing constraints that should shape your recommendations
@@ -489,7 +488,11 @@ prompts:
       evidence — actively ensure they cite DIFFERENT EIDs
 
     QUALITY REQUIREMENTS:
-    - Cite [E###] for external research claims. Your own analysis and engineering judgment need no citation.
+    - Write one factual assertion per sentence and cite its supporting [E###] inline.
+    - Keep the scope or measurement conditions in that sentence. State proposals and
+      hypotheses as distinct sentences and use conditional wording.
+    - Use numbers from the sources. Omit illustrative numbers, inferred causal links,
+      and cross-source claims about a shared environment unless the evidence establishes them.
     - Every final main section must include at least one [E###] citation inside
       its own body argument sentences; sections of 800+ characters should aim
       for at least two body-native citations.
@@ -687,9 +690,6 @@ prompts:
   review_v2: |
     Topic: {topic}
 
-    Review assignment: {review_name}
-    Focus: {review_focus}
-
     Draft report to review:
 
     {draft}
@@ -700,8 +700,8 @@ prompts:
     Evidence table (verify citations against this):
     {evidence_table}
 
-    You are an expert reviewer assigned to: {review_name}.
-    Your focus: {review_focus}.
+    Review assignment: {review_name}
+    Focus: {review_focus}
 
     Conduct a rigorous, adversarial review. For EACH major claim in the report:
 

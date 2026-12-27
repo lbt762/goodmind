@@ -20,7 +20,7 @@
     {
       "name": "深度理论分析",
       "requirements": {"reasoning": 0.7, "long_context": 0.3},
-      "provider": "claude_thinking"
+      "provider": "gemini_thinking"
     }
   ],
   "review_angles": [
@@ -43,21 +43,21 @@
   "status": "ok",
   "context": "perspective: 深度理论分析",
   "requirements": {"reasoning": 0.7, "long_context": 0.3},
-  "selected": "claude_thinking",
+  "selected": "gemini_thinking",
   "scores": {
-    "claude_thinking": {
-      "raw_score": 96.5,
+    "gemini_thinking": {
+      "raw_score": 99.3,
       "reliability": 1.0,
-      "final_score": 96.5,
+      "final_score": 99.3,
       "breakdown": {
-        "reasoning": {"score": 98, "weight": 0.7, "contribution": 68.6},
-        "long_context": {"score": 95, "weight": 0.3, "contribution": 28.5}
+        "reasoning": {"score": 99, "weight": 0.7, "contribution": 69.3},
+        "long_context": {"score": 100, "weight": 0.3, "contribution": 30.0}
       }
     },
     "claude": {
-      "raw_score": 95.0,
+      "raw_score": 97.0,
       "reliability": 1.0,
-      "final_score": 95.0
+      "final_score": 97.0
     }
   }
 }
@@ -71,7 +71,7 @@
 {
   "stage": "deep_analysis_model",
   "status": "selected",
-  "provider": "claude_thinking"
+  "provider": "gemini_thinking"
 }
 ```
 
@@ -96,7 +96,7 @@ Model Selection Log: run-20260327T045115Z-2738f53e
 
    🔍 深度理论分析
       Requirements: {'reasoning': 0.7, 'long_context': 0.3}
-      → Model: claude_thinking
+      → Model: gemini_thinking
 
    🔍 最新进展追踪
       Requirements: {'realtime': 0.6, 'reasoning': 0.3, 'speed': 0.1}
@@ -104,20 +104,20 @@ Model Selection Log: run-20260327T045115Z-2738f53e
 
 🎯 perspective: 深度理论分析
    Requirements: {'reasoning': 0.7, 'long_context': 0.3}
-   Selected: claude_thinking
+   Selected: gemini_thinking
 
-   ✓ claude_thinking: 96.5
-      (raw: 96.5, reliability: 1.00)
-        reasoning: 98 × 0.7 = 68.6
-        long_context: 95 × 0.3 = 28.5
+   ✓ gemini_thinking: 99.3
+      (raw: 99.3, reliability: 1.00)
+        reasoning: 99 × 0.7 = 69.3
+        long_context: 100 × 0.3 = 30.0
 
-     claude: 95.0
-      (raw: 95.0, reliability: 1.00)
+     claude: 97.0
+      (raw: 97.0, reliability: 1.00)
 
-     gpt: 86.8
-      (raw: 86.8, reliability: 1.00)
+     gpt: 93.3
+      (raw: 93.3, reliability: 1.00)
 
-⚙️  deep_analysis: claude_thinking
+⚙️  deep_analysis: gemini_thinking
 ⚙️  draft: gemini
 ⚙️  verify: gpt_fast
 ```

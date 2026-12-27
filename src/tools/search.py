@@ -1,53 +1,29 @@
-"""Web search tool — wraps search adapters for agent use."""
+"""Search adapters for model-selected research queries."""
 
 from __future__ import annotations
 
 from langchain_core.tools import tool
 
-# Lazy-cached adapters (built once on first tool call)
-_adapters = None
-
-
-def _get_adapters():
-    global _adapters
-    if _adapters is None:
-        from src.search.adapters import build_adapters
-        _adapters = build_adapters()
-    return _adapters
+from src.search.adapters import SearchMode
+from src.search.rerank import search_with_diagnostics
+from src.utils import sanitize_search_query
 
 
 @tool
-async def search_web(query: str) -> str:
-    """Search the web for research papers, benchmarks, and technical reports.
-
-    Use this when you need additional evidence beyond what's in the evidence table.
-    Returns formatted search results with titles, URLs, and snippets.
-    """
-    adapters = _get_adapters()
-    all_results: list[dict] = []
-    for adapter in adapters:
-        try:
-            results = await adapter.search(query, max_results=5)
-            all_results.extend(results)
-        except Exception:
-            continue
-
-    if not all_results:
+async def search_web(query: str, mode: SearchMode = "auto") -> str:
+    """Search for public sources. Use academic for papers or web for general pages."""
+    query = sanitize_search_query(query)
+    if not query:
+        return "Invalid search query. Use a single, specific query."
+    results, diagnostics = await search_with_diagnostics(query, mode=mode, probe_urls=False)
+    if not results:
+        adapters = diagnostics["adapters"]
+        if not adapters:
+            return "No general web search adapter is configured. Use academic mode for papers."
+        if all(adapter["error"] for adapter in adapters):
+            return "Search failed. No search adapter returned a response."
         return "No results found."
-
-    # Deduplicate by URL
-    seen: set[str] = set()
-    unique: list[dict] = []
-    for r in all_results:
-        url = r.get("url", "")
-        if url and url not in seen:
-            seen.add(url)
-            unique.append(r)
-
-    lines: list[str] = []
-    for r in unique[:10]:
-        title = r.get("title", "Untitled")
-        url = r.get("url", "")
-        snippet = r.get("snippet", "")[:200]
-        lines.append(f"- {title}\n  URL: {url}\n  {snippet}")
-    return "\n\n".join(lines)
+    return "\n\n".join(
+        f"- {item['title']}\n  URL: {item['url']}\n  {item['snippet'][:200]}"
+        for item in results
+    )

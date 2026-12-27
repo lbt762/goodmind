@@ -47,6 +47,21 @@ _DEFAULT_MAX_BLOCKS = 8
 _DEFAULT_BUDGET_RATIO = 0.15
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        parsed = float(value)
+        return parsed if parsed == parsed and parsed not in {float("inf"), float("-inf")} else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def contains_highlight_tags(value: Any) -> bool:
     """Return true when a JSON-like value contains evidence highlight tags."""
     if isinstance(value, dict):
@@ -73,11 +88,20 @@ def build_evidence_highlights(
     budget_ratio: float = _DEFAULT_BUDGET_RATIO,
 ) -> dict[str, Any]:
     """Select a compact set of important indexed blocks for a model call."""
+    workspace = workspace if isinstance(workspace, dict) else {}
     purpose = str(purpose or "agent")
-    max_blocks = _max_blocks_for_purpose(purpose) if max_blocks is None else int(max_blocks)
+    max_blocks = (
+        _max_blocks_for_purpose(purpose)
+        if max_blocks is None else max(1, _safe_int(max_blocks, _DEFAULT_MAX_BLOCKS))
+    )
+    budget_ratio = max(0.01, min(1.0, _safe_float(budget_ratio, _DEFAULT_BUDGET_RATIO)))
     candidates = _candidate_blocks(workspace)
+    try:
+        workspace_version = max(0, _safe_int(workspace.get("version", 0), 0))
+    except AttributeError:
+        workspace_version = 0
     if not candidates:
-        return _empty_result(purpose, workspace_version=int(workspace.get("version", 0) or 0))
+        return _empty_result(purpose, workspace_version=workspace_version)
 
     open_targets = _open_issue_targets(workspace)
     recent_targets = _recent_write_targets(workspace)
@@ -103,7 +127,7 @@ def build_evidence_highlights(
     if not scored:
         return _empty_result(
             purpose,
-            workspace_version=int(workspace.get("version", 0) or 0),
+            workspace_version=workspace_version,
             candidate_count=len(candidates),
         )
 
@@ -117,7 +141,7 @@ def build_evidence_highlights(
             -float(item.get("score", 0.0)),
             str(item.get("target_type") or ""),
             str(item.get("target_id") or ""),
-            int(item.get("ordinal", 0) or 0),
+            _safe_int(item.get("ordinal", 0), 0),
         ),
     )[:limit]
     selected = sorted(
@@ -125,14 +149,14 @@ def build_evidence_highlights(
         key=lambda item: (
             str(item.get("target_type") or ""),
             str(item.get("target_id") or ""),
-            int(item.get("ordinal", 0) or 0),
+            _safe_int(item.get("ordinal", 0), 0),
         ),
     )
     highlighted_text = "\n\n".join(_format_highlight(item) for item in selected)
     return {
         "schema_version": 1,
         "purpose": purpose,
-        "workspace_version": int(workspace.get("version", 0) or 0),
+        "workspace_version": workspace_version,
         "budget": {
             "max_blocks": max_blocks,
             "budget_ratio": budget_ratio,
@@ -155,7 +179,9 @@ def _candidate_blocks(workspace: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             if item.get("status") in {"superseded", "failed"}:
                 continue
-            index = (item.get("metadata") or {}).get("content_index")
+            metadata = item.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            index = metadata.get("content_index")
             if not isinstance(index, dict):
                 content = str(item.get("content") or "")
                 if not content.strip():
@@ -169,7 +195,9 @@ def _candidate_blocks(workspace: dict[str, Any]) -> list[dict[str, Any]]:
                     )
                 except Exception:
                     continue
-            for block in index.get("blocks", []) or []:
+            raw_blocks = index.get("blocks", [])
+            raw_blocks = raw_blocks if isinstance(raw_blocks, (list, tuple)) else []
+            for block in raw_blocks:
                 if not isinstance(block, dict):
                     continue
                 summary = str(block.get("summary") or "").strip()
@@ -180,14 +208,14 @@ def _candidate_blocks(workspace: dict[str, Any]) -> list[dict[str, Any]]:
                     "target_id": str(item.get("id") or block.get("target_id") or ""),
                     "title": str(item.get("title") or ""),
                     "block_id": str(block.get("id") or ""),
-                    "ordinal": int(block.get("ordinal", 0) or 0),
+                    "ordinal": _safe_int(block.get("ordinal", 0), 0),
                     "summary": summary,
                     "evidence_ids": _string_list(block.get("evidence_ids")),
                     "has_citation": bool(block.get("has_citation")),
                     "last_patch_id": str(item.get("last_patch_id") or ""),
                     "last_session_id": str(item.get("last_session_id") or ""),
                     "created_by": str(item.get("created_by") or ""),
-                    "revision": int(item.get("revision", 0) or 0),
+                    "revision": _safe_int(item.get("revision", 0), 0),
                 })
     return candidates
 
@@ -285,10 +313,14 @@ def _open_issue_targets(workspace: dict[str, Any]) -> set[str]:
 
 def _recent_write_targets(workspace: dict[str, Any]) -> set[str]:
     targets: set[str] = set()
-    for result in (workspace.get("patch_history", []) or [])[-8:]:
+    raw_history = workspace.get("patch_history", []) if isinstance(workspace, dict) else []
+    history = raw_history if isinstance(raw_history, (list, tuple)) else []
+    for result in history[-8:]:
         if not isinstance(result, dict):
             continue
-        for op in result.get("applied_ops", []) or []:
+        raw_ops = result.get("applied_ops", [])
+        raw_ops = raw_ops if isinstance(raw_ops, (list, tuple)) else []
+        for op in raw_ops:
             if not isinstance(op, dict):
                 continue
             target_id = str(op.get("target_id") or "")
@@ -302,7 +334,7 @@ def _known_evidence_ids(workspace: dict[str, Any]) -> set[str]:
     table = evidence.get("table", []) if isinstance(evidence, dict) else []
     return {
         str(item.get("eid") or "")
-        for item in table
+        for item in (table if isinstance(table, (list, tuple)) else [])
         if isinstance(item, dict) and item.get("eid")
     }
 

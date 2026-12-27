@@ -48,19 +48,45 @@ def build(user_id: str) -> AppContainer:
     backend = os.getenv("STORAGE_BACKEND", "file").lower()
 
     if backend == "pg":
-        return _build_pg(user_id)
+        raise RuntimeError(
+            "PostgreSQL AppContainer requires async initialization; "
+            "use await src.container.build_async(user_id)."
+        )
+    return _build_file(user_id)
+
+
+async def build_async(user_id: str) -> AppContainer:
+    """Build a container from async runtime code."""
+    backend = os.getenv("STORAGE_BACKEND", "file").lower()
+
+    if backend == "pg":
+        return await _build_pg_async(user_id)
     return _build_file(user_id)
 
 
 def _build_file(user_id: str) -> AppContainer:
     from src.adapters.file.experience import FileExperience
-    from src.adapters.file.memory import DualFileMemory
+    from src.adapters.file.memory import DualFileMemory, UnavailableMemory
     from src.adapters.file.run_store import FileRunStore
     from src.adapters.file.workspace_store import SQLiteWorkspaceStore
 
     run_store = FileRunStore(user_id=user_id)
+    try:
+        memory = DualFileMemory(user_id=user_id)
+    except Exception as exc:
+        # Chroma is optional runtime memory.  Keep the durable run/workspace
+        # stores usable when its package or on-disk index is unavailable.
+        import logging
+        logging.getLogger(__name__).warning(
+            "Vector memory unavailable; continuing without RAG: %s: %s",
+            type(exc).__name__,
+            str(exc)[:500],
+        )
+        memory = UnavailableMemory(
+            f"{type(exc).__name__}: {str(exc)[:450]}"
+        )
     return AppContainer(
-        memory=DualFileMemory(user_id=user_id),
+        memory=memory,
         experience=FileExperience(user_id=user_id),
         run_store=run_store,
         workspace_store=SQLiteWorkspaceStore(user_id=user_id),
@@ -69,17 +95,22 @@ def _build_file(user_id: str) -> AppContainer:
     )
 
 
-def _build_pg(user_id: str) -> AppContainer:
-    import asyncio
+async def _build_pg_async(user_id: str) -> AppContainer:
     from src.adapters.pg.db import get_pool
+
+    pool = await get_pool()
+    container = _build_pg_from_pool(user_id, pool)
+    experience = container.experience
+    if hasattr(experience, "load_cache"):
+        await experience.load_cache()
+    return container
+
+
+def _build_pg_from_pool(user_id: str, pool) -> AppContainer:
     from src.adapters.pg.experience import PgExperience
     from src.adapters.pg.memory import DualPgMemory
     from src.adapters.pg.run_store import PgRunStore
     from src.adapters.pg.workspace_store import PgWorkspaceStore
-
-    # get_pool() is async; call synchronously here via the running loop.
-    # In server context this is called inside an async route, so the loop exists.
-    pool = asyncio.get_event_loop().run_until_complete(get_pool())
 
     project_root = Path(__file__).resolve().parent.parent
     run_base = project_root / "runs" / user_id

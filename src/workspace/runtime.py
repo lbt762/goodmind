@@ -8,16 +8,23 @@ without storing a mirror payload in WorkspaceState.
 from __future__ import annotations
 
 from copy import deepcopy
+import math
 from typing import Any
 
 from src.content_index import build_content_index
 from src.cot import scrub_private_cot
 from src.evidence_highlight import scrub_highlight_tags
+from src.utils import (
+    evidence_is_admissible,
+    sanitize_reader_facing_text,
+    strip_internal_evidence_audit_sections,
+)
 from src.workspace.patches import (
     build_final_plan_patch,
     build_review_patch,
     build_verification_patch,
 )
+from src.workspace.research import evidence_fingerprint
 from src.workspace.state import (
     Artifact,
     EvidenceLink,
@@ -28,9 +35,24 @@ from src.workspace.state import (
     artifact_id,
     evidence_link_id,
     extract_evidence_ids,
+    issue_id,
     query_id,
     section_id,
 )
+
+
+def _safe_list(value: Any) -> list[Any]:
+    """Return only sequence-shaped values from persisted/model data."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _safe_nonnegative_int(value: Any, default: int = 0) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _scrub_workspace_value(value: Any) -> tuple[Any, list[str]]:
@@ -41,11 +63,24 @@ def _scrub_workspace_value(value: Any) -> tuple[Any, list[str]]:
 
 def node_input_state(workspace: WorkspaceState) -> dict[str, Any]:
     """Build a flat node input from native workspace objects."""
-    goal = workspace.get("goal", {})
-    plan = workspace.get("plan", {})
-    evidence = workspace.get("evidence", {})
-    active_config = workspace.get("configuration", {}).get("active", {})
-    artifacts = workspace.get("artifacts", {}) or {}
+    goal_raw = workspace.get("goal", {}) if isinstance(workspace, dict) else {}
+    plan_raw = workspace.get("plan", {}) if isinstance(workspace, dict) else {}
+    evidence_raw = workspace.get("evidence", {}) if isinstance(workspace, dict) else {}
+    configuration_raw = workspace.get("configuration", {}) if isinstance(workspace, dict) else {}
+    goal = dict(goal_raw) if isinstance(goal_raw, dict) else {}
+    plan = dict(plan_raw) if isinstance(plan_raw, dict) else {}
+    evidence = dict(evidence_raw) if isinstance(evidence_raw, dict) else {}
+    active_raw = configuration_raw.get("active", {}) if isinstance(configuration_raw, dict) else {}
+    active_config = dict(active_raw) if isinstance(active_raw, dict) else {}
+    artifacts_raw = workspace.get("artifacts", {}) if isinstance(workspace, dict) else {}
+    artifacts = artifacts_raw if isinstance(artifacts_raw, dict) else {}
+    queries_raw = workspace.get("queries", {}) if isinstance(workspace, dict) else {}
+    queries = (
+        [item for item in queries_raw.values() if isinstance(item, dict)]
+        if isinstance(queries_raw, dict) else []
+    )
+    output_policy = active_config.get("output_policy")
+    output_policy = output_policy if isinstance(output_policy, dict) else {}
 
     reports_by_perspective: dict[str, dict[str, Any]] = {}
     reviews = []
@@ -56,65 +91,155 @@ def node_input_state(workspace: WorkspaceState) -> dict[str, Any]:
     final_plan = None
     for artifact in _active_artifacts_by_iteration(artifacts):
         atype = artifact.get("type")
+        public_content, _filter_info = sanitize_reader_facing_text(
+            artifact.get("content", "")
+        )
+        if (
+            atype == "draft"
+            and bool(output_policy.get("hide_internal_evidence_audit"))
+        ):
+            public_content, _audit_filter_info = strip_internal_evidence_audit_sections(
+                public_content
+            )
         if atype == "report":
             perspective = str(artifact.get("title", "report"))
+            metadata = artifact.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
             reports_by_perspective[perspective] = {
                 "perspective": artifact.get("title", "report"),
-                "text": artifact.get("content", ""),
-                **(artifact.get("metadata", {}) or {}),
+                "text": public_content,
+                **metadata,
             }
         elif atype == "review":
+            metadata = artifact.get("metadata")
+            metadata = metadata if isinstance(metadata, dict) else {}
             reviews.append({
                 "angle": artifact.get("title", "Review"),
-                "text": artifact.get("content", ""),
-                **(artifact.get("metadata", {}) or {}),
+                "text": public_content,
+                **metadata,
             })
         elif atype == "analysis":
-            deep_analysis = artifact.get("content", "")
+            deep_analysis = public_content
         elif atype == "draft":
-            draft = artifact.get("content", "")
+            draft = public_content
         elif atype == "verification":
-            verification_report = artifact.get("content", "")
+            verification_report = public_content
         elif atype == "markdown":
-            final_markdown = artifact.get("content", "")
+            final_markdown = public_content
         elif atype == "final_plan":
-            final_plan = artifact.get("metadata", {}).get("plan")
+            metadata = artifact.get("metadata")
+            if isinstance(metadata, dict):
+                candidate = metadata.get("plan")
+                if isinstance(candidate, dict):
+                    final_plan = candidate
 
     reports = list(reports_by_perspective.values())
     reviews.sort(key=lambda r: str(r.get("angle", "")))
     return {
-        "topic": goal.get("topic", ""),
-        "constraints": goal.get("constraints", ""),
-        "direction_context": goal.get("direction_context", ""),
-        "query_guidance": active_config.get("query_guidance", ""),
-        "controller_guidance": active_config.get("controller_guidance", ""),
-        "prompt_overrides": active_config.get("prompt_overrides", {}),
-        "workspace_search": active_config.get("search", {}),
-        "model_policy": active_config.get("model_policy", {}),
-        "perspectives": plan.get("perspectives", []),
-        "review_angles": plan.get("review_angles", []),
-        "interactions": plan.get("interactions", []),
-        "perspective_insights": plan.get("perspective_insights", []),
-        "insight_ledger": plan.get("insight_ledger", []),
-        "interaction_brief": plan.get("interaction_brief", []),
-        "queries": list((workspace.get("queries", {}) or {}).values()),
-        "sources": evidence.get("sources", []),
-        "evidence_table": evidence.get("table", []),
-        "search_diagnostics": evidence.get("diagnostics", []),
+        "topic": str(goal.get("topic") or ""),
+        "constraints": str(goal.get("constraints") or ""),
+        "direction_context": str(goal.get("direction_context") or ""),
+        "scope_policy": (
+            dict(active_config.get("scope_policy"))
+            if isinstance(active_config.get("scope_policy"), dict) else {}
+        ),
+        "query_guidance": str(active_config.get("query_guidance") or ""),
+        "controller_guidance": str(active_config.get("controller_guidance") or ""),
+        "prompt_overrides": (
+            dict(active_config.get("prompt_overrides"))
+            if isinstance(active_config.get("prompt_overrides"), dict) else {}
+        ),
+        "workspace_search": (
+            dict(active_config.get("search"))
+            if isinstance(active_config.get("search"), dict) else {}
+        ),
+        "source_policy": (
+            dict(active_config.get("source_policy"))
+            if isinstance(active_config.get("source_policy"), dict) else {}
+        ),
+        "output_policy": output_policy,
+        "model_policy": (
+            dict(active_config.get("model_policy"))
+            if isinstance(active_config.get("model_policy"), dict) else {}
+        ),
+        "perspectives": [
+            item for item in _safe_list(plan.get("perspectives", []))
+            if isinstance(item, dict)
+        ],
+        "review_angles": [
+            item for item in _safe_list(plan.get("review_angles", []))
+            if isinstance(item, dict)
+        ],
+        "interactions": [
+            item for item in _safe_list(plan.get("interactions", []))
+            if isinstance(item, dict)
+        ],
+        "perspective_insights": [
+            item for item in _safe_list(plan.get("perspective_insights", []))
+            if isinstance(item, dict)
+        ],
+        "insight_ledger": [
+            item for item in _safe_list(plan.get("insight_ledger", []))
+            if isinstance(item, dict)
+        ],
+        "interaction_brief": [
+            item for item in _safe_list(plan.get("interaction_brief", []))
+            if isinstance(item, dict)
+        ],
+        "queries": queries,
+        "sources": [
+            item for item in _safe_list(evidence.get("sources", []))
+            if isinstance(item, dict) and evidence_is_admissible(item)
+        ],
+        "evidence_table": [
+            item for item in _safe_list(evidence.get("table", []))
+            if isinstance(item, dict) and evidence_is_admissible(item)
+        ],
+        "search_diagnostics": [
+            item for item in _safe_list(evidence.get("diagnostics", []))
+            if isinstance(item, dict)
+        ],
         "reports": reports,
-        "augmented_reports": plan.get("augmented_reports", []),
-        "routing_signals": plan.get("routing_signals", {}),
-        "memory_hits": plan.get("memory_hits", []),
+        "research_results": [
+            {"target": task.get("specification", {}).get("target"),
+             "findings": str(artifacts[task["artifact_id"]].get("content") or "")[:1200],
+             "evidence_ids": artifacts[task["artifact_id"]].get("evidence_ids", [])}
+            for task in (plan.get("research_execution") or {}).get("tasks", {}).values()
+            if task.get("status") == "completed" and task.get("artifact_id") in artifacts
+        ],
+        # ``augmented_reports`` is a list of perspective names (strings),
+        # unlike the other plan collections which contain mappings.  Preserve
+        # those names so a completed depth pass is not forgotten on the next
+        # projection and routed back through augmentation indefinitely.
+        "augmented_reports": [
+            str(item).strip()
+            for item in _safe_list(plan.get("augmented_reports", []))
+            if isinstance(item, str) and str(item).strip()
+        ],
+        "routing_signals": (
+            dict(plan.get("routing_signals"))
+            if isinstance(plan.get("routing_signals"), dict) else {}
+        ),
+        "memory_hits": [
+            item for item in _safe_list(plan.get("memory_hits", []))
+            if isinstance(item, dict)
+        ],
         "deep_analysis": deep_analysis,
         "draft": draft,
         "verification_report": verification_report,
-        "verification_state": plan.get("verification_state", {}),
+        "verification_state": (
+            dict(plan.get("verification_state"))
+            if isinstance(plan.get("verification_state"), dict) else {}
+        ),
         "reviews": reviews,
         "critique_technical": reviews[0]["text"] if len(reviews) >= 1 else "",
         "critique_product": reviews[1]["text"] if len(reviews) >= 2 else "",
-        "chain_check_result": plan.get("chain_check_result", {}),
-        "_draft_retries": plan.get("_draft_retries", 0),
-        "_draft_feedback": plan.get("_draft_feedback", ""),
+        "chain_check_result": (
+            dict(plan.get("chain_check_result"))
+            if isinstance(plan.get("chain_check_result"), dict) else {}
+        ),
+        "_draft_retries": _safe_nonnegative_int(plan.get("_draft_retries", 0)),
+        "_draft_feedback": str(plan.get("_draft_feedback") or ""),
         "final_plan": final_plan,
         "final_markdown": final_markdown,
     }
@@ -127,12 +252,24 @@ def project_node_update(
     node: str,
 ) -> dict[str, Any]:
     """Project a flat node update into native workspace fields."""
+    # A failed/corrupt snapshot can reach this boundary before the normal
+    # resume normalizer runs (for example, when a custom caller invokes a
+    # node directly).  Treat a non-mapping workspace as an empty one so the
+    # error is represented by a conservative update instead of another
+    # ``AttributeError``.
+    if not isinstance(workspace, dict):
+        workspace = {}  # type: ignore[assignment]
+    if not isinstance(update, dict):
+        update = {}
     update = {
         k: v for k, v in (update or {}).items()
         if k != "_workspace_patches"
     }
     update, _warnings = _scrub_workspace_value(update)
-    iteration = int(workspace.get("run", {}).get("iteration", 0))
+    try:
+        iteration = max(0, int(workspace.get("run", {}).get("iteration", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        iteration = 0
     projected = _project_update_to_workspace(workspace, update, node=node, iteration=iteration)
     merged: WorkspaceState = {**workspace, **projected}  # type: ignore[assignment]
     quality = compute_quality(
@@ -153,31 +290,59 @@ def _project_update_to_workspace(
     node: str,
     iteration: int,
 ) -> dict[str, Any]:
-    plan = deepcopy(workspace.get("plan", {}))
-    evidence = deepcopy(workspace.get("evidence", {}))
-    queries = deepcopy(workspace.get("queries", {}))
-    artifacts = deepcopy(workspace.get("artifacts", {}))
-    sections = deepcopy(workspace.get("sections", {}))
-    evidence_links = deepcopy(workspace.get("evidence_links", {}))
-    issues = deepcopy(workspace.get("issues", {}))
+    if not isinstance(update, dict):
+        update = {}
+    plan = deepcopy(workspace.get("plan", {})) if isinstance(workspace.get("plan", {}), dict) else {}
+    evidence = deepcopy(workspace.get("evidence", {})) if isinstance(workspace.get("evidence", {}), dict) else {}
+    queries = deepcopy(workspace.get("queries", {})) if isinstance(workspace.get("queries", {}), dict) else {}
+    artifacts = deepcopy(workspace.get("artifacts", {})) if isinstance(workspace.get("artifacts", {}), dict) else {}
+    sections = deepcopy(workspace.get("sections", {})) if isinstance(workspace.get("sections", {}), dict) else {}
+    evidence_links = deepcopy(workspace.get("evidence_links", {})) if isinstance(workspace.get("evidence_links", {}), dict) else {}
+    issues = deepcopy(workspace.get("issues", {})) if isinstance(workspace.get("issues", {}), dict) else {}
 
-    for key in (
+    list_plan_keys = {
         "perspectives",
         "review_angles",
         "interactions",
         "perspective_insights",
         "insight_ledger",
         "interaction_brief",
-        "routing_signals",
         "memory_hits",
         "augmented_reports",
-        "verification_state",
-        "chain_check_result",
-        "_draft_retries",
-        "_draft_feedback",
-    ):
+    }
+    dict_plan_keys = {"routing_signals", "verification_state", "chain_check_result"}
+    scalar_plan_keys = {"_draft_retries", "_draft_feedback"}
+    for key in list_plan_keys | dict_plan_keys | scalar_plan_keys:
         if key in update:
-            plan[key] = update[key]
+            value = update[key]
+            if key in list_plan_keys:
+                if isinstance(value, (list, tuple)):
+                    # Most plan collections contain mappings, while
+                    # ``augmented_reports`` intentionally stores perspective
+                    # names as strings.  Keep the declared shape for each
+                    # field and discard malformed entries at the boundary.
+                    if key == "augmented_reports":
+                        plan[key] = [
+                            str(item).strip()
+                            for item in value
+                            if isinstance(item, str) and str(item).strip()
+                        ]
+                    else:
+                        plan[key] = [
+                            item for item in value
+                            if isinstance(item, dict)
+                        ]
+                else:
+                    plan[key] = []
+            elif key == "_draft_retries":
+                try:
+                    plan[key] = max(0, int(value or 0))
+                except (TypeError, ValueError, OverflowError):
+                    plan[key] = 0
+            elif key == "_draft_feedback":
+                plan[key] = str(value or "")
+            else:
+                plan[key] = dict(value) if isinstance(value, dict) else {}
 
     if "queries" in update:
         for idx, raw in enumerate(update.get("queries", []) or [], start=1):
@@ -196,30 +361,68 @@ def _project_update_to_workspace(
             }
 
     if "sources" in update:
-        evidence["sources"] = update.get("sources", [])
+        raw_sources = update.get("sources", [])
+        evidence["sources"] = (
+            [item for item in raw_sources if isinstance(item, dict)]
+            if isinstance(raw_sources, (list, tuple))
+            else []
+        )
     if "evidence_table" in update:
-        evidence["table"] = update.get("evidence_table", [])
+        raw_table = update.get("evidence_table", [])
+        evidence["table"] = (
+            [item for item in raw_table if isinstance(item, dict)]
+            if isinstance(raw_table, (list, tuple))
+            else []
+        )
     if "search_diagnostics" in update:
-        evidence["diagnostics"] = update.get("search_diagnostics", [])
+        raw_diagnostics = update.get("search_diagnostics", [])
+        evidence["diagnostics"] = (
+            [item for item in raw_diagnostics if isinstance(item, dict)]
+            if isinstance(raw_diagnostics, (list, tuple))
+            else []
+        )
     if "coverage_audit" in update:
-        plan["coverage_audit"] = update.get("coverage_audit", {})
+        plan["coverage_audit"] = (
+            dict(update.get("coverage_audit"))
+            if isinstance(update.get("coverage_audit"), dict) else {}
+        )
 
     if "reports" in update:
         insights = list(plan.get("perspective_insights", []) or [])
-        for report in update.get("reports", []) or []:
+        for report in _safe_list(update.get("reports", [])):
             if isinstance(report, dict) and report.get("text"):
+                perspective = str(report.get("perspective") or "report")
+                _supersede_prior_text_artifacts(
+                    artifacts,
+                    sections,
+                    evidence_links,
+                    kind="report",
+                    title=perspective,
+                )
                 _upsert_text_artifact(
                     artifacts, sections, evidence_links,
                     kind="report",
-                    title=str(report.get("perspective") or "report"),
+                    title=perspective,
                     content=str(report.get("text") or ""),
                     node=node,
                     iteration=iteration,
                     metadata={k: v for k, v in report.items() if k != "text"},
                 )
+                _resolve_report_failure_issue(
+                    issues,
+                    perspective,
+                    node=node,
+                )
                 insight = report.get("perspective_insight")
                 if isinstance(insight, dict):
                     insights = _upsert_perspective_insight(insights, insight)
+            elif isinstance(report, dict):
+                _upsert_report_failure_issue(
+                    issues,
+                    report,
+                    node=node,
+                    iteration=iteration,
+                )
         plan["perspective_insights"] = insights
 
     text_artifacts = {
@@ -230,6 +433,14 @@ def _project_update_to_workspace(
     }
     for key, (kind, title) in text_artifacts.items():
         if update.get(key):
+            if kind in {"analysis", "draft"}:
+                _supersede_prior_text_artifacts(
+                    artifacts,
+                    sections,
+                    evidence_links,
+                    kind=kind,
+                    title=title,
+                )
             _upsert_text_artifact(
                 artifacts, sections, evidence_links,
                 kind=kind,
@@ -241,7 +452,7 @@ def _project_update_to_workspace(
             )
 
     if "reviews" in update:
-        for idx, review in enumerate(update.get("reviews", []) or [], start=1):
+        for idx, review in enumerate(_safe_list(update.get("reviews", [])), start=1):
             if isinstance(review, dict) and review.get("text"):
                 title = str(review.get("angle") or review.get("name") or f"Review {idx}")
                 _upsert_text_artifact(
@@ -254,7 +465,7 @@ def _project_update_to_workspace(
                     metadata={k: v for k, v in review.items() if k != "text"},
                 )
 
-    if update.get("final_plan"):
+    if isinstance(update.get("final_plan"), dict):
         _upsert_final_plan_artifact(
             artifacts,
             sections,
@@ -276,6 +487,41 @@ def _project_update_to_workspace(
     }
 
 
+def _supersede_prior_text_artifacts(
+    artifacts: dict[str, Artifact],
+    sections: dict[str, Section],
+    evidence_links: dict[str, EvidenceLink],
+    *,
+    kind: str,
+    title: str,
+) -> None:
+    """Keep only the newest active revision of a mutable text artifact.
+
+    Verification batches are intentionally append-only for auditability; this
+    helper is used only for reports, analysis, and drafts whose previous
+    revision is no longer valid input for a downstream model.
+    """
+    for aid, artifact in list(artifacts.items()):
+        if not isinstance(artifact, dict):
+            continue
+        if artifact.get("type") != kind or str(artifact.get("title") or "") != str(title):
+            continue
+        if artifact.get("status") not in (None, "active", "draft"):
+            continue
+        artifact["status"] = "superseded"
+        for sid, section in list(sections.items()):
+            if not isinstance(section, dict) or str(section.get("artifact_id") or "") != str(aid):
+                continue
+            section["status"] = "superseded"
+            for link_id, link in list(evidence_links.items()):
+                if (
+                    isinstance(link, dict)
+                    and link.get("target_type") == "section"
+                    and str(link.get("target_id") or "") == str(sid)
+                ):
+                    evidence_links.pop(link_id, None)
+
+
 def compute_quality(
     workspace_or_flat: dict[str, Any],
     previous: dict[str, Any] | None = None,
@@ -285,15 +531,20 @@ def compute_quality(
     evidence_links: dict[str, EvidenceLink] | None = None,
 ) -> dict[str, Any]:
     """Compute a deterministic quality snapshot from native workspace data."""
-    previous = previous or {}
+    previous = previous if isinstance(previous, dict) else {}
+    workspace_or_flat = workspace_or_flat if isinstance(workspace_or_flat, dict) else {}
     flat = (
         node_input_state(workspace_or_flat) if "goal" in workspace_or_flat
         else workspace_or_flat
     )
-    reports = flat.get("reports", []) or []
-    evidence_table = flat.get("evidence_table", []) or []
-    sources = flat.get("sources", []) or []
-    reviews = flat.get("reviews", []) or []
+    reports_raw = flat.get("reports", []) or []
+    evidence_raw = flat.get("evidence_table", []) or []
+    sources_raw = flat.get("sources", []) or []
+    reviews_raw = flat.get("reviews", []) or []
+    reports = [item for item in reports_raw if isinstance(item, dict)] if isinstance(reports_raw, (list, tuple)) else []
+    evidence_table = [item for item in evidence_raw if isinstance(item, dict)] if isinstance(evidence_raw, (list, tuple)) else []
+    sources = [item for item in sources_raw if isinstance(item, dict)] if isinstance(sources_raw, (list, tuple)) else []
+    reviews = [item for item in reviews_raw if isinstance(item, dict)] if isinstance(reviews_raw, (list, tuple)) else []
 
     thin_reports = [
         r.get("perspective", "unknown")
@@ -301,39 +552,80 @@ def compute_quality(
         if isinstance(r, dict) and r.get("is_thin")
     ]
 
+    raw_workspace_plan = (
+        workspace_or_flat.get("plan", {})
+        if "goal" in workspace_or_flat else {}
+    )
     workspace_coverage_audit = (
-        (workspace_or_flat.get("plan", {}) if "goal" in workspace_or_flat else {})
-        .get("coverage_audit")
+        raw_workspace_plan.get("coverage_audit")
+        if isinstance(raw_workspace_plan, dict) else None
     )
     coverage_audit = (
         flat.get("coverage_audit")
         or workspace_coverage_audit
         or previous.get("coverage_audit")
     )
-    coverage_pct = float(previous.get("coverage_pct", 0.0) or 0.0)
-    citation_relevance = dict(previous.get("citation_relevance", {}) or {})
-    final_plan_section_quality = dict(previous.get("final_plan_section_quality", {}) or {})
+    try:
+        coverage_pct = float(previous.get("coverage_pct", 0.0) or 0.0)
+        if not math.isfinite(coverage_pct):
+            coverage_pct = 0.0
+    except (TypeError, ValueError, OverflowError):
+        coverage_pct = 0.0
+    raw_relevance = previous.get("citation_relevance", {})
+    citation_relevance = dict(raw_relevance) if isinstance(raw_relevance, dict) else {}
+    raw_section_quality = previous.get("final_plan_section_quality", {})
+    final_plan_section_quality = (
+        dict(raw_section_quality) if isinstance(raw_section_quality, dict) else {}
+    )
     if isinstance(coverage_audit, dict):
-        coverage_pct = float(coverage_audit.get("utilization_pct", coverage_pct) or 0.0)
-        citation_relevance = dict(
-            coverage_audit.get("citation_relevance", citation_relevance) or {}
+        try:
+            coverage_pct = float(
+                coverage_audit.get("utilization_pct", coverage_pct) or 0.0
+            )
+            if not math.isfinite(coverage_pct):
+                raise ValueError("non-finite coverage metric")
+        except (TypeError, ValueError, OverflowError):
+            # Keep the already-normalized previous value when an adapter writes
+            # a malformed or non-finite utilization metric.
+            pass
+        raw_relevance = coverage_audit.get("citation_relevance", citation_relevance)
+        citation_relevance = (
+            dict(raw_relevance) if isinstance(raw_relevance, dict) else {}
         )
-        final_plan_section_quality = dict(
-            coverage_audit.get("final_plan_section_quality", final_plan_section_quality) or {}
+        raw_section_quality = coverage_audit.get(
+            "final_plan_section_quality",
+            final_plan_section_quality,
+        )
+        final_plan_section_quality = (
+            dict(raw_section_quality) if isinstance(raw_section_quality, dict) else {}
         )
 
-    perspectives = flat.get("perspectives", []) or []
-    report_names = {r.get("perspective") for r in reports if isinstance(r, dict)}
+    perspectives_raw = flat.get("perspectives", []) or []
+    perspectives = [item for item in perspectives_raw if isinstance(item, dict)] if isinstance(perspectives_raw, (list, tuple)) else []
+    # Model payloads occasionally put a list/object in ``perspective``.  The
+    # quality snapshot is diagnostic data, so coerce it to text before using
+    # it as a set key; an unhashable field must not abort the controller pass.
+    report_names = {
+        str(r.get("perspective") or "")
+        for r in reports
+        if isinstance(r, dict)
+    }
     missing = [
-        p.get("name", "")
+        str(p.get("name") or "")
         for p in perspectives
-        if isinstance(p, dict) and p.get("name") not in report_names
+        if (
+            isinstance(p, dict)
+            and str(p.get("name") or "") not in report_names
+        )
     ]
 
     blockers = []
     if thin_reports:
         blockers.append("thin_reports")
-    if citation_relevance.get("low", 0):
+    if (
+        citation_relevance.get("low", 0)
+        and citation_relevance.get("method") != "keyword"
+    ):
         blockers.append("low_relevance_citations")
     if final_plan_section_quality.get("uncited_section_count", 0):
         blockers.append("uncited_final_plan_sections")
@@ -341,6 +633,8 @@ def compute_quality(
         blockers.append("short_final_plan_sections")
     if final_plan_section_quality.get("auto_only_section_count", 0):
         blockers.append("auto_only_final_plan_citations")
+    if final_plan_section_quality.get("invalid_citation_count", 0):
+        blockers.append("invalid_final_plan_citations")
 
     verification_progress = _verification_progress(flat)
     verification_stale = _verification_is_stale(flat, verification_progress)
@@ -353,16 +647,13 @@ def compute_quality(
     if verification_started and not verification_complete:
         blockers.append("stale_verification" if verification_stale else "incomplete_verification")
 
-    issues = issues or {}
-    sections = sections or {}
-    evidence_links = evidence_links or {}
-    min_review_count = max(2, len(flat.get("review_angles", []) or []))
-    verification_issues_contextualized = (
-        verification_complete and len(reviews) >= min_review_count
-    )
+    issues = issues if isinstance(issues, dict) else {}
+    sections = sections if isinstance(sections, dict) else {}
+    evidence_links = evidence_links if isinstance(evidence_links, dict) else {}
     open_blocker_count = sum(
         1 for issue in issues.values()
-        if _issue_blocks_convergence(issue, verification_issues_contextualized)
+        if isinstance(issue, dict)
+        if _issue_blocks_convergence(issue)
     )
     if open_blocker_count:
         blockers.append("open_workspace_issues")
@@ -370,12 +661,15 @@ def compute_quality(
     native_section_count = 0
     body_section_count = 0
     for section in sections.values():
+        if not isinstance(section, dict):
+            continue
         if section.get("role", "body") != "body":
             continue
         body_section_count += 1
         sid = section.get("id", "")
         if any(
-            link.get("target_type") == "section"
+            isinstance(link, dict)
+            and link.get("target_type") == "section"
             and link.get("target_id") == sid
             and link.get("cited_in_body")
             for link in evidence_links.values()
@@ -420,8 +714,16 @@ def build_workspace_patches_from_update(
     node: str,
 ) -> list[WorkspacePatch]:
     """Convert a flat node update into first-class patches for transactional store."""
+    if not isinstance(workspace, dict):
+        workspace = {}  # type: ignore[assignment]
+    if not isinstance(update, dict):
+        return []
     update, _warnings = _scrub_workspace_value(update or {})
-    iteration = int(workspace.get("run", {}).get("iteration", 0))
+    run = workspace.get("run", {}) if isinstance(workspace.get("run", {}), dict) else {}
+    try:
+        iteration = max(0, int(run.get("iteration", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        iteration = 0
     patches: list[WorkspacePatch] = []
     ops: list[dict[str, Any]] = []
     if any(
@@ -435,20 +737,27 @@ def build_workspace_patches_from_update(
             "interaction_brief",
         )
     ):
-        value = {
-            k: update[k]
-            for k in (
-                "perspectives",
-                "review_angles",
-                "interactions",
-                "perspective_insights",
-                "insight_ledger",
-                "interaction_brief",
+        value: dict[str, Any] = {}
+        for key in (
+            "perspectives",
+            "review_angles",
+            "interactions",
+            "perspective_insights",
+            "insight_ledger",
+            "interaction_brief",
+        ):
+            if key not in update:
+                continue
+            raw_value = update[key]
+            value[key] = (
+                [item for item in raw_value if isinstance(item, dict)]
+                if isinstance(raw_value, (list, tuple))
+                else []
             )
-            if k in update
-        }
         ops.append({"op": "update_plan", "value": value})
-    for idx, raw in enumerate(update.get("queries", []) or [], start=1):
+    raw_queries = update.get("queries", [])
+    raw_queries = raw_queries if isinstance(raw_queries, (list, tuple)) else []
+    for idx, raw in enumerate(raw_queries, start=1):
         if isinstance(raw, dict):
             perspective = str(raw.get("perspective") or "global")
             qid = raw.get("id") or query_id(perspective, idx, iteration)
@@ -478,32 +787,61 @@ def build_workspace_patches_from_update(
             "value": {"sources": sources, "table": table},
         })
     else:
-        for source in update.get("sources", []) or []:
+        raw_sources = update.get("sources", [])
+        raw_sources = raw_sources if isinstance(raw_sources, (list, tuple)) else []
+        for source in raw_sources:
             if isinstance(source, dict):
                 ops.append({"op": "upsert_evidence_source", "value": source})
-        for item in update.get("evidence_table", []) or []:
+        raw_table = update.get("evidence_table", [])
+        raw_table = raw_table if isinstance(raw_table, (list, tuple)) else []
+        for item in raw_table:
             if isinstance(item, dict):
                 ops.append({"op": "upsert_evidence_item", "value": item})
-    for diagnostic in update.get("search_diagnostics", []) or []:
+    raw_diagnostics = update.get("search_diagnostics", [])
+    raw_diagnostics = raw_diagnostics if isinstance(raw_diagnostics, (list, tuple)) else []
+    for diagnostic in raw_diagnostics:
         if isinstance(diagnostic, dict):
             ops.append({"op": "append_evidence_diagnostic", "value": diagnostic})
-    plan_updates = {
-        k: update[k]
-        for k in (
-            "routing_signals",
-            "memory_hits",
-            "augmented_reports",
-            "perspective_insights",
-            "insight_ledger",
-            "interaction_brief",
-            "verification_state",
-            "chain_check_result",
-            "_draft_retries",
-            "_draft_feedback",
-            "coverage_audit",
-        )
-        if k in update
-    }
+    plan_updates: dict[str, Any] = {}
+    for key in (
+        "routing_signals",
+        "memory_hits",
+        "augmented_reports",
+        "perspective_insights",
+        "insight_ledger",
+        "interaction_brief",
+        "verification_state",
+        "chain_check_result",
+        "_draft_retries",
+        "_draft_feedback",
+        "coverage_audit",
+    ):
+        if key not in update:
+            continue
+        raw_value = update[key]
+        if key in {"routing_signals", "verification_state", "chain_check_result", "coverage_audit"}:
+            plan_updates[key] = dict(raw_value) if isinstance(raw_value, dict) else {}
+        elif key in {"_draft_retries"}:
+            try:
+                plan_updates[key] = max(0, int(raw_value or 0))
+            except (TypeError, ValueError, OverflowError):
+                plan_updates[key] = 0
+        elif key == "_draft_feedback":
+            plan_updates[key] = str(raw_value or "")
+        elif isinstance(raw_value, (list, tuple)):
+            if key == "augmented_reports":
+                plan_updates[key] = [
+                    str(item).strip()
+                    for item in raw_value
+                    if isinstance(item, str) and str(item).strip()
+                ]
+            else:
+                plan_updates[key] = [
+                    item for item in raw_value
+                    if isinstance(item, dict)
+                ]
+        else:
+            plan_updates[key] = []
     if plan_updates:
         ops.append({"op": "update_plan", "value": plan_updates})
     if ops:
@@ -514,23 +852,56 @@ def build_workspace_patches_from_update(
             "ops": ops,
             "rationale": f"Record {node} native workspace state update.",
         })
-    for report in update.get("reports", []) or []:
+    raw_reports = update.get("reports", [])
+    raw_reports = raw_reports if isinstance(raw_reports, (list, tuple)) else []
+    for report in raw_reports:
         if isinstance(report, dict) and report.get("text"):
-            patches.append(_text_artifact_patch(
+            perspective = str(report.get("perspective") or "report")
+            patch = _text_artifact_patch(
                 kind="report",
-                title=str(report.get("perspective") or "report"),
+                title=perspective,
                 content=str(report.get("text") or ""),
                 node=node,
                 iteration=iteration,
                 metadata={k: v for k, v in report.items() if k != "text"},
+            )
+            _append_prior_text_supersede_ops(
+                workspace,
+                patch,
+                kind="report",
+                title=perspective,
+            )
+            _append_report_failure_resolution_op(
+                workspace,
+                patch,
+                perspective=perspective,
+                node=node,
+            )
+            patches.append(patch)
+        elif isinstance(report, dict):
+            patches.append(_report_failure_issue_patch(
+                report,
+                node=node,
+                iteration=iteration,
             ))
     report_insights = [
         report.get("perspective_insight")
-        for report in update.get("reports", []) or []
-        if isinstance(report, dict) and isinstance(report.get("perspective_insight"), dict)
+        for report in raw_reports
+        if (
+            isinstance(report, dict)
+            and report.get("text")
+            and isinstance(report.get("perspective_insight"), dict)
+        )
     ]
     if report_insights:
-        current = list(workspace.get("plan", {}).get("perspective_insights", []) or [])
+        raw_current = (
+            workspace.get("plan", {}).get("perspective_insights", [])
+            if isinstance(workspace.get("plan", {}), dict) else []
+        )
+        current = [
+            item for item in _safe_list(raw_current)
+            if isinstance(item, dict)
+        ]
         for insight in report_insights:
             current = _upsert_perspective_insight(current, insight)
         patches.append({
@@ -557,15 +928,30 @@ def build_workspace_patches_from_update(
             )
             if key == "draft":
                 _append_downstream_supersede_ops(workspace, patch)
+            elif kind == "analysis":
+                _append_prior_text_supersede_ops(
+                    workspace,
+                    patch,
+                    kind=kind,
+                    title=key,
+                )
             patches.append(patch)
     if update.get("verification_report"):
+        verification_state = update.get("verification_state")
+        has_structured_verdicts = (
+            isinstance(verification_state, dict)
+            and verification_state.get("mode") == "batch_evidence"
+        )
         patches.append(build_verification_patch(
             workspace,
             text=str(update.get("verification_report") or ""),
             iteration=iteration,
             metadata={},
+            infer_issues_from_text=not has_structured_verdicts,
         ))
-    for idx, review in enumerate(update.get("reviews", []) or [], start=1):
+    raw_reviews = update.get("reviews", [])
+    raw_reviews = raw_reviews if isinstance(raw_reviews, (list, tuple)) else []
+    for idx, review in enumerate(raw_reviews, start=1):
         if isinstance(review, dict) and review.get("text"):
             angle = str(review.get("angle") or review.get("name") or f"Review {idx}")
             patches.append(build_review_patch(
@@ -574,7 +960,7 @@ def build_workspace_patches_from_update(
                 text=str(review.get("text") or ""),
                 iteration=iteration,
             ))
-    if update.get("final_plan"):
+    if isinstance(update.get("final_plan"), dict):
         patches.append(build_final_plan_patch(
             workspace,
             plan=update["final_plan"],
@@ -661,12 +1047,218 @@ def _text_artifact_patch(
     }
 
 
+def _append_prior_text_supersede_ops(
+    workspace: WorkspaceState,
+    patch: WorkspacePatch,
+    *,
+    kind: str,
+    title: str,
+) -> None:
+    """Add reducer operations that retire older mutable text revisions."""
+    if kind not in {"report", "analysis"}:
+        return
+    artifacts = workspace.get("artifacts", {}) if isinstance(workspace, dict) else {}
+    if not isinstance(artifacts, dict):
+        return
+    new_id = ""
+    for op in _safe_list(patch.get("ops", [])):
+        if not isinstance(op, dict) or op.get("op") != "create_artifact":
+            continue
+        value = op.get("value")
+        if isinstance(value, dict):
+            new_id = str(value.get("id") or "")
+            break
+    if not new_id:
+        return
+    ops = [op for op in _safe_list(patch.get("ops", [])) if isinstance(op, dict)]
+    existing_targets = {
+        str(op.get("target_id") or "")
+        for op in ops
+        if op.get("op") == "supersede_artifact"
+    }
+    for aid, artifact in artifacts.items():
+        if not isinstance(artifact, dict):
+            continue
+        if str(aid) == new_id:
+            continue
+        if artifact.get("type") != kind or str(artifact.get("title") or "") != str(title):
+            continue
+        if artifact.get("status") not in (None, "active", "draft"):
+            continue
+        target = str(aid)
+        if target in existing_targets:
+            continue
+        ops.append({
+            "op": "supersede_artifact",
+            "target_type": "artifact",
+            "target_id": target,
+            "rationale": "Newer text artifact revision supersedes this artifact.",
+        })
+    patch["ops"] = ops
+
+
+def _report_failure_issue_patch(
+    report: dict[str, Any],
+    *,
+    node: str,
+    iteration: int,
+) -> WorkspacePatch:
+    perspective = str(report.get("perspective") or "report")
+    safe_perspective = _safe_id_fragment(perspective)
+    failure = report.get("failure") if isinstance(report.get("failure"), dict) else {}
+    provider = str(
+        failure.get("provider")
+        or report.get("provider")
+        or report.get("selected_provider")
+        or ""
+    )
+    failure_type = str(failure.get("type") or "empty_report")
+    message = str(failure.get("message") or "Report generation produced no usable text.")
+    iid = _report_failure_issue_id(perspective)
+    issue = _report_failure_issue(
+        iid=iid,
+        perspective=perspective,
+        provider=provider,
+        failure_type=failure_type,
+        message=message,
+        node=node,
+        iteration=iteration,
+    )
+    return {
+        "patch_id": f"patch-{node}-{iteration}-report-failure-{safe_perspective or 'report'}",
+        "author": node,
+        "lock_scope": default_lock_scope(node, kind="report", title=perspective),
+        "base_revisions": {},
+        "ops": [{"op": "create_issue", "value": issue}],
+        "rationale": "Record failed report generation instead of silently dropping an empty report.",
+    }
+
+
+def _append_report_failure_resolution_op(
+    workspace: WorkspaceState,
+    patch: WorkspacePatch,
+    *,
+    perspective: str,
+    node: str,
+) -> None:
+    iid = _report_failure_issue_id(perspective)
+    issue = (workspace.get("issues", {}) or {}).get(iid)
+    if not isinstance(issue, dict) or issue.get("status", "open") == "resolved":
+        return
+    ops = _safe_list(patch.get("ops", []))
+    ops = [op for op in ops if isinstance(op, dict)]
+    ops.append({
+        "op": "resolve_issue",
+        "target_type": "issue",
+        "target_id": iid,
+        "rationale": "Report artifact was generated successfully for this perspective.",
+    })
+    patch["ops"] = ops
+    patch["resolves_issue_ids"] = sorted(set([
+        *(patch.get("resolves_issue_ids", []) or []),
+        iid,
+    ]))
+
+
+def _resolve_report_failure_issue(
+    issues: dict[str, Issue],
+    perspective: str,
+    *,
+    node: str,
+) -> None:
+    iid = _report_failure_issue_id(perspective)
+    issue = issues.get(iid)
+    if not isinstance(issue, dict) or issue.get("status", "open") == "resolved":
+        return
+    issue["status"] = "resolved"
+    issue["resolved_by"] = node
+    issue["resolution_rationale"] = (
+        "Report artifact was generated successfully for this perspective."
+    )
+
+
+def _upsert_report_failure_issue(
+    issues: dict[str, Issue],
+    report: dict[str, Any],
+    *,
+    node: str,
+    iteration: int,
+) -> None:
+    perspective = str(report.get("perspective") or "report")
+    failure = report.get("failure") if isinstance(report.get("failure"), dict) else {}
+    provider = str(
+        failure.get("provider")
+        or report.get("provider")
+        or report.get("selected_provider")
+        or ""
+    )
+    failure_type = str(failure.get("type") or "empty_report")
+    message = str(failure.get("message") or "Report generation produced no usable text.")
+    iid = _report_failure_issue_id(perspective)
+    issues[iid] = _report_failure_issue(
+        iid=iid,
+        perspective=perspective,
+        provider=provider,
+        failure_type=failure_type,
+        message=message,
+        node=node,
+        iteration=iteration,
+    )
+
+
+def _report_failure_issue(
+    *,
+    iid: str,
+    perspective: str,
+    provider: str,
+    failure_type: str,
+    message: str,
+    node: str,
+    iteration: int,
+) -> Issue:
+    return {
+        "id": iid,
+        "type": "report_generation_failed",
+        "severity": "blocker",
+        "target_type": "perspective",
+        "target_id": perspective,
+        "status": "open",
+        "rationale": (
+            f"Report generation for perspective '{perspective}' failed with "
+            f"{failure_type}; no artifact was created. Provider: {provider or 'unknown'}."
+        ),
+        "created_by": node,
+        "metadata": {
+            "perspective": perspective,
+            "provider": provider,
+            "failure_type": failure_type,
+            "message": message[:500],
+            "iteration": iteration,
+        },
+    }
+
+
+def _safe_id_fragment(value: str) -> str:
+    safe = "".join(ch.lower() if ch.isalnum() else "-" for ch in value).strip("-")
+    return "-".join(part for part in safe.split("-") if part)
+
+
+def _report_failure_issue_id(perspective: str) -> str:
+    return issue_id("report_generation_failed", _safe_id_fragment(perspective) or "report")
+
+
 def _append_downstream_supersede_ops(
     workspace: WorkspaceState,
     patch: WorkspacePatch,
 ) -> None:
     """Invalidate active artifacts that depend on the previous draft."""
+    issue_rationale = "Draft changed; issue belongs to superseded downstream artifact."
     downstream_types = {
+        # A new draft supersedes the previous draft revision as well as every
+        # artifact derived from it.  Leaving old draft artifacts active makes
+        # context builders carry multiple full drafts, inflates verification
+        # manifests, and can make a resumed run appear perpetually stale.
+        "draft",
         "verification",
         "verification_manifest",
         "verification_batch",
@@ -674,18 +1266,55 @@ def _append_downstream_supersede_ops(
         "final_plan",
         "markdown",
     }
-    ops = list(patch.get("ops", []) or [])
+    ops = [
+        op for op in _safe_list(patch.get("ops", []))
+        if isinstance(op, dict)
+    ]
+    # A retry within the same iteration reuses the deterministic artifact ID.
+    # Do not supersede the artifact that this very patch is about to create.
+    patch_artifact_ids = {
+        str((op.get("value") or {}).get("id") or "")
+        for op in ops
+        if op.get("op") == "create_artifact"
+        and isinstance(op.get("value"), dict)
+    }
+    review_final_artifact_ids: set[str] = set()
     for artifact in _active_artifacts_by_iteration(workspace.get("artifacts", {}) or {}):
         if artifact.get("type") not in downstream_types:
             continue
         aid = str(artifact.get("id") or "")
         if not aid:
             continue
+        if aid in patch_artifact_ids:
+            continue
+        if artifact.get("type") in {"review", "final_plan"}:
+            review_final_artifact_ids.add(aid)
         ops.append({
             "op": "supersede_artifact",
             "target_type": "artifact",
             "target_id": aid,
             "rationale": "Draft changed; downstream artifact must be regenerated.",
+        })
+    resolved_issue_ids: set[str] = set()
+    raw_issues = workspace.get("issues", {})
+    issue_values = raw_issues.values() if isinstance(raw_issues, dict) else []
+    for issue in issue_values:
+        if not isinstance(issue, dict):
+            continue
+        iid = str(issue.get("id") or "")
+        if not iid or iid in resolved_issue_ids:
+            continue
+        if not _issue_belongs_to_superseded_downstream(
+            issue,
+            review_final_artifact_ids,
+        ):
+            continue
+        resolved_issue_ids.add(iid)
+        ops.append({
+            "op": "resolve_issue",
+            "target_type": "issue",
+            "target_id": iid,
+            "rationale": issue_rationale,
         })
     if len(ops) != len(patch.get("ops", []) or []):
         patch["ops"] = ops
@@ -693,6 +1322,31 @@ def _append_downstream_supersede_ops(
         patch["rationale"] = (
             f"{rationale} Supersede stale downstream artifacts after draft rewrite."
         ).strip()
+
+
+def _issue_belongs_to_superseded_downstream(
+    issue: Issue,
+    review_final_artifact_ids: set[str],
+) -> bool:
+    if issue.get("status", "open") not in {"open", "assigned"}:
+        return False
+    if issue.get("type") in {
+        "verification_unsupported_claim",
+        "verification_unverified_claim",
+        "verification_partial_support",
+    }:
+        return True
+    metadata = issue.get("metadata", {}) or {}
+    if not isinstance(metadata, dict):
+        return False
+    for key in (
+        "review_artifact_id",
+        "final_plan_artifact_id",
+        "artifact_id",
+    ):
+        if str(metadata.get(key) or "") in review_final_artifact_ids:
+            return True
+    return False
 
 
 def default_lock_scope(
@@ -735,7 +1389,7 @@ def default_lock_scope(
                 and op.get("op") == "update_plan"
                 and isinstance(op.get("value"), dict)
                 and any(k in op["value"] for k in ("perspective_insights", "insight_ledger", "interaction_brief"))
-                for op in patch.get("ops", []) or []
+                for op in _safe_list(patch.get("ops", []))
             )
         )
     ):
@@ -817,7 +1471,10 @@ def _upsert_text_artifact(
         "evidence_ids": eids,
         "metadata": artifact_metadata,
         "section_ids": [sid],
-        "revision": int(artifacts.get(aid, {}).get("revision", 0)),
+        "revision": _safe_nonnegative_int(
+            artifacts.get(aid, {}).get("revision", 0)
+            if isinstance(artifacts.get(aid), dict) else 0
+        ),
         "provenance": {"node": node},
     }
     sections[sid] = {
@@ -828,8 +1485,16 @@ def _upsert_text_artifact(
         "role": "body",
         "status": "active",
         "evidence_ids": eids,
-        "issue_ids": list(sections.get(sid, {}).get("issue_ids", [])),
-        "revision": int(sections.get(sid, {}).get("revision", 0)),
+        "issue_ids": [
+            str(item) for item in _safe_list(
+                sections.get(sid, {}).get("issue_ids", [])
+                if isinstance(sections.get(sid), dict) else []
+            )
+        ],
+        "revision": _safe_nonnegative_int(
+            sections.get(sid, {}).get("revision", 0)
+            if isinstance(sections.get(sid), dict) else 0
+        ),
         "created_by": node,
         "iteration": iteration,
         "metadata": section_metadata,
@@ -870,6 +1535,9 @@ def _replace_section_links(
     node: str,
 ) -> None:
     for link_id, link in list(evidence_links.items()):
+        if not isinstance(link, dict):
+            evidence_links.pop(link_id, None)
+            continue
         if link.get("target_type") == "section" and link.get("target_id") == sid:
             evidence_links.pop(link_id, None)
     for eid in eids:
@@ -889,10 +1557,26 @@ def _replace_section_links(
 def _active_artifacts_by_iteration(artifacts: dict[str, Artifact]) -> list[Artifact]:
     items = [
         artifact for artifact in artifacts.values()
-        if artifact.get("status") in (None, "active", "draft")
+        if isinstance(artifact, dict)
+        and artifact.get("status") in (None, "active", "draft")
     ]
-    items.sort(key=lambda a: (int(a.get("iteration", 0)), str(a.get("id", ""))))
+    def _iteration(item: dict[str, Any]) -> int:
+        try:
+            return int(item.get("iteration", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    items.sort(key=lambda a: (_iteration(a), str(a.get("id", ""))))
     return items
+
+
+def verification_verdict_counts(verdicts: dict[str, Any]) -> dict[str, int]:
+    labels = [str(item.get("verdict") or "UNVERIFIED").upper() for item in verdicts.values() if isinstance(item, dict)]
+    unverified = sum(label in {"UNVERIFIED", "NEEDS_EXTERNAL_CHECK"} for label in labels)
+    return {
+        "processed_count": len(labels),
+        "verified_count": len(labels) - unverified,
+        "unverified_count": unverified,
+    }
 
 
 def _verification_progress(flat: dict[str, Any]) -> dict[str, Any]:
@@ -901,15 +1585,27 @@ def _verification_progress(flat: dict[str, Any]) -> dict[str, Any]:
         return {}
     if not progress.get("mode") and "complete" not in progress:
         return {}
+    def _int(value: Any) -> int:
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    verdicts = progress.get("verdicts")
+    counts = verification_verdict_counts(verdicts) if isinstance(verdicts, dict) else {
+        "processed_count": _int(progress.get("processed_count", progress.get("verified_count", 0))),
+        "verified_count": _int(progress.get("verified_count", 0)),
+        "unverified_count": _int(progress.get("unverified_count", 0)),
+    }
     return {
         "mode": progress.get("mode", ""),
         "complete": bool(progress.get("complete")),
-        "claim_count": int(progress.get("claim_count", 0) or 0),
-        "verified_count": int(progress.get("verified_count", 0) or 0),
-        "batch_size": int(progress.get("batch_size", 0) or 0),
-        "next_batch_index": int(progress.get("next_batch_index", 0) or 0),
-        "batch_total": int(progress.get("batch_total", 0) or 0),
-        "draft_fingerprint": progress.get("draft_fingerprint", ""),
+        "claim_count": _int(progress.get("claim_count", 0)),
+        **counts,
+        "batch_size": _int(progress.get("batch_size", 0)),
+        "next_batch_index": _int(progress.get("next_batch_index", 0)),
+        "batch_total": _int(progress.get("batch_total", 0)),
+        "draft_fingerprint": str(progress.get("draft_fingerprint", "") or ""),
+        "evidence_fingerprint": str(progress.get("evidence_fingerprint", "") or ""),
     }
 
 
@@ -918,7 +1614,10 @@ def _verification_is_stale(flat: dict[str, Any], progress: dict[str, Any]) -> bo
     if not draft or not progress:
         return False
     fingerprint = str(progress.get("draft_fingerprint") or "")
-    return bool(fingerprint) and fingerprint != _draft_fingerprint(draft)
+    if fingerprint and fingerprint != _draft_fingerprint(draft):
+        return True
+    source_fingerprint = str(progress.get("evidence_fingerprint") or "")
+    return bool(source_fingerprint) and source_fingerprint != evidence_fingerprint(flat.get("evidence_table", []))
 
 
 def _draft_fingerprint(draft: str) -> str:
@@ -930,21 +1629,10 @@ def _draft_fingerprint(draft: str) -> str:
     return hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def _issue_blocks_convergence(
-    issue: Issue,
-    verification_issues_contextualized: bool,
-) -> bool:
+def _issue_blocks_convergence(issue: Issue) -> bool:
     if issue.get("status", "open") not in {"open", "assigned"}:
         return False
     if issue.get("severity") != "blocker":
-        return False
-    if (
-        verification_issues_contextualized
-        and issue.get("type") in {
-            "verification_unsupported_claim",
-            "verification_unverified_claim",
-        }
-    ):
         return False
     return True
 
@@ -956,21 +1644,60 @@ def complete_action(
     advance_iteration: bool = True,
 ) -> dict[str, Any]:
     """Mark an expert action as completed and increment controller iteration."""
-    run = dict(workspace.get("run", {}))
-    control = dict(workspace.get("control", {}))
-    budget = dict(control.get("budget", {}))
-    current_iteration = int(run.get("iteration", 0))
+    workspace = workspace if isinstance(workspace, dict) else {}
+    raw_run = workspace.get("run", {})
+    raw_control = workspace.get("control", {})
+    run = dict(raw_run) if isinstance(raw_run, dict) else {}
+    control = dict(raw_control) if isinstance(raw_control, dict) else {}
+    raw_budget = control.get("budget", {})
+    budget = dict(raw_budget) if isinstance(raw_budget, dict) else {}
+    try:
+        current_iteration = max(0, int(run.get("iteration", 0) or 0))
+    except (TypeError, ValueError, OverflowError):
+        current_iteration = 0
+    try:
+        max_iterations = max(1, int(control.get("max_iterations", 12) or 12))
+    except (TypeError, ValueError, OverflowError):
+        max_iterations = 12
     if advance_iteration:
         run["iteration"] = current_iteration + 1
     run["status"] = "running"
     control["last_action"] = node
     control["next_action"] = "controller"
     if node == "search":
-        budget["search_rounds"] = int(budget.get("search_rounds", 0)) + 1
+        budget["search_rounds"] = _safe_counter(budget.get("search_rounds", 0)) + 1
     if node == "draft":
-        budget["draft_rounds"] = int(budget.get("draft_rounds", 0)) + 1
+        budget["draft_rounds"] = _safe_counter(budget.get("draft_rounds", 0)) + 1
     if node == "verify_draft":
-        budget["verification_batches"] = int(budget.get("verification_batches", 0)) + 1
+        raw_plan = workspace.get("plan", {})
+        raw_verification = raw_plan.get("verification_state", {}) if isinstance(raw_plan, dict) else {}
+        verification_state = raw_verification if isinstance(raw_verification, dict) else {}
+        current_fingerprint = str(
+            verification_state.get("draft_fingerprint")
+            or ""
+        )
+        source_fingerprint = verification_state.get("evidence_fingerprint")
+        if source_fingerprint:
+            current_fingerprint = f"{current_fingerprint}:{source_fingerprint}"
+        if current_fingerprint and current_fingerprint != str(
+            budget.get("verification_fingerprint") or ""
+        ):
+            budget["verification_batches"] = 0
+            budget["verification_fingerprint"] = current_fingerprint
+        budget["verification_batches"] = _safe_counter(
+            budget.get("verification_batches", 0)
+        ) + 1
+    if current_iteration >= max_iterations and node in {
+        "verify_sources",
+        "write_reports",
+        "review",
+        "finalize",
+    }:
+        raw_recovery = control.get("terminal_recovery_attempts", {})
+        recovery = dict(raw_recovery) if isinstance(raw_recovery, dict) else {}
+        action_key = str(node)
+        recovery[action_key] = _safe_counter(recovery.get(action_key, 0)) + 1
+        control["terminal_recovery_attempts"] = recovery
     control["budget"] = budget
     return {
         "run": run,
@@ -982,4 +1709,11 @@ def complete_action(
             "content": f"{node} completed",
         }],
     }
+
+
+def _safe_counter(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 

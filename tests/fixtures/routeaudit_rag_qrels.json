@@ -1,0 +1,31 @@
+{
+  "project": "routeaudit",
+  "grade_2": "Directly answers a material part of the question",
+  "grade_1": "Provides useful context or corroboration for the answer",
+  "queries": [
+    {"id":"P01","set":"protocol","language":"zh","query":"第一轮验证最多可以从多少个开发题里筛选，至少要留下几道合格题才有资格进入下一步？","direct":["user-20a42fcbeb9e5477"],"support":["user-03a63b64b53fc1c9"]},
+    {"id":"P02","set":"protocol","language":"zh","query":"想把最终差异归因到编排方式，两组的模型、工具反馈和运行环境需要怎样保持一致？","direct":["user-e702c7e5724bab6c"],"support":["user-e054fc25ca346256"]},
+    {"id":"P03","set":"protocol","language":"zh","query":"两个独立评审拿到匿名代码后，分别要标注哪些内容？遇到影响结论的概念角色分歧时怎么记？","direct":["user-b04eb490f16854bf"],"support":[]},
+    {"id":"P04","set":"protocol","language":"zh","query":"有人已经看过同一道题的参考证据，把评分页面上的旧材料遮住之后可以安排他来评分吗？","direct":["user-5c17a73ee65e72ef"],"support":["user-d3d4deafbf3f9226"]},
+    {"id":"P05","set":"protocol","language":"zh","query":"同一道题的两份候选如果都分给一位评审，怎样避免前一次审阅影响后一次，以及这一安排何时冻结？","direct":["user-cc426ef477a4a910"],"support":["user-7ca5933063391872"]},
+    {"id":"P06","set":"protocol","language":"zh","query":"正式实验前有多少条检查器夹具和负向对照？夹具里必须登记哪些预期结果？","direct":["user-77aac6ecfc298866"],"support":["user-ecad65bb6e7e8920"]},
+    {"id":"P07","set":"protocol","language":"zh","query":"正式运行途中模型构建版本变了，后续题目该怎么处理？如果恢复不了原版本，最终状态怎么记？","direct":["user-867b6861a27058aa"],"support":[]},
+    {"id":"P08","set":"protocol","language":"zh","query":"教学判题平台的数据按什么单位把调参和验证分开？什么时候完成划分？","direct":["user-d296babe8ec63597"],"support":[]},
+    {"id":"P09","set":"protocol","language":"zh","query":"获准内部研究以后，可以直接公开学生提交的程序吗？哪些身份字段不能进入研究数据？","direct":["user-36cac7b26a297e3f"],"support":[]},
+    {"id":"P10","set":"protocol","language":"zh","query":"从历史提交里发现一个反例能说明什么？如果想估计这种路线在自然提交里有多常见，抽样应该怎么做？","direct":["user-ae91f16cd444a750","user-3ea0601132c39963"],"support":["user-b0caa3c7b2426322"]},
+    {"id":"P11","set":"protocol","language":"zh","query":"自然数据的人工复核可靠性环节，每道题检查几份程序、共需多少道题？还要产出哪些统计量？","direct":["user-7a0fc2c477dab8d5"],"support":["user-8d9811ecd397a4f4"]},
+    {"id":"P12","set":"protocol","language":"zh","query":"准备条件全部达标之后，是否就能开始隐藏实验？还需要谁给出什么批准？","direct":["user-ada2f4f917548ab3","user-f310f9efa9821aa9"],"support":[]},
+    {"id":"P13","set":"protocol","language":"zh","query":"如果一题是在第一轮正式调用之后才写出来的，还能进入第二轮确证池吗？候选集应该在什么时候锁定？","direct":["user-a27f84b87d49a577","user-5df4bf13caaf5abb"],"support":["user-11a1bd8b54a685bf"]},
+    {"id":"P14","set":"protocol","language":"zh","query":"抽到的正式样本事后被发现不符合资格时，第一次调用模型之前和之后分别要怎么处置？","direct":["user-3d074330b7a2e131"],"support":["user-84d25b6cc3317ef1"]},
+    {"id":"E01","set":"literature","language":"zh","query":"哪项评测给模型一个真实的 GitHub 问题和代码库，让它修复现有项目？早期版本收录多少个问题？","direct":["evidence-e0cb42ccf284cb44"],"support":[]},
+    {"id":"E02","set":"literature","language":"en","query":"How much did repeated sampling at 100 attempts improve Codex on its docstring-to-Python benchmark?","direct":["evidence-2d3901bbb6e3ae49","evidence-0f790e361493acf6"],"support":[]},
+    {"id":"E03","set":"literature","language":"en","query":"Which benchmark puts language-model agents in eight interactive environments, and what failure modes did its authors identify?","direct":["evidence-1bb96f4eca559b02"],"support":[]},
+    {"id":"E04","set":"literature","language":"zh","query":"如果用不改变行为的代码重构降低训练数据重合，哪个工具量化了重合率降幅？","direct":["evidence-5c2901dfb3fa6541"],"support":[]},
+    {"id":"E05","set":"literature","language":"en","query":"How can I audit benchmark contamination without access to training data by checking confidence before and after adding other examples?","direct":["evidence-991fa376180aaa2c"],"support":[]},
+    {"id":"E06","set":"literature","language":"zh","query":"有一种搜索纠错只在普通小模型修不好的情况下调用大模型，两种办法都失败怎么办？","direct":["evidence-1044b7dedf1e6c4f"],"support":[]},
+    {"id":"E07","set":"literature","language":"en","query":"Can a search engine suggest related queries at cold start and later incorporate historical searches when its logs become available?","direct":["evidence-e3f7242ed14a0cb3"],"support":[]},
+    {"id":"E08","set":"literature","language":"zh","query":"生成代码已经达到百分之百代码覆盖，怎样进一步检查用户要求里是否还有根本没被测试的功能？","direct":["evidence-e3b4aea9c5ce29a3"],"support":[]},
+    {"id":"E09","set":"literature","language":"en","query":"What framework uses native MCP tools for agent evaluation and records intermediate tool interactions beyond success or failure?","direct":["evidence-b540b8522d528c58","evidence-b63bbeaa54220bbd"],"support":[]},
+    {"id":"E10","set":"literature","language":"zh","query":"想对照两种公开的训练数据重合排查方法，哪些资料分别讲了逐字网页匹配和语义层面的匹配？","direct":["evidence-f7a3a71b609f29aa","evidence-4c97ce915f55f224"],"support":["evidence-4adfde0a308fd3f4"]}
+  ]
+}

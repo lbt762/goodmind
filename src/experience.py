@@ -218,6 +218,13 @@ class ExperienceStore:
 
     def _failure_suggestion(self, target: dict[str, Any]) -> str:
         error = str(target.get("error") or "unknown")
+        if error.startswith("unpublished_final_plan"):
+            reason = error.split(":", 1)[1] if ":" in error else "quality_gate"
+            return (
+                "Run completed with an unpublished final-plan candidate ("
+                f"{reason}). Resolve the remaining quality blockers in the run "
+                "audit before promoting it to final_plan.md."
+            )
         if _looks_like_provider_error(error) or self._has_recent_provider_failures():
             return (
                 f"Run failed: {error}. "

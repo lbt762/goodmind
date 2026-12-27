@@ -41,6 +41,7 @@ from src.project import get_prompt, get_role_config
 from langchain_core.runnables import RunnableConfig
 from src.utils import (
     build_messages,
+    evidence_is_admissible,
     extract_evidence_ids,
     extract_json_from_response,
     format_evidence_compact,
@@ -58,6 +59,33 @@ _SECTION_REWRITE_MIN_EVIDENCE = 2
 _SECTION_REWRITE_MAX_CONTEXT_CHARS = 900
 _WEAK_CITATION_CONTEXT_CHARS = 40
 _FINAL_PLAN_SECTION_MIN_CHARS = max(MIN_SECTION_CONTENT_CHARS, 500)
+_PROGRAMMATIC_MIN_SECTIONS = 1
+_SECTION_REWRITE_MIN_RETENTION_RATIO = 0.75
+_SECTION_REWRITE_PRESERVE_MIN_CHARS = 1200
+
+
+def _subcall_config(
+    parent_config: RunnableConfig | None,
+    *,
+    logger: Any,
+    workspace: Any | None = None,
+) -> RunnableConfig:
+    """Preserve CLI/runtime controls for finalizer helper LLM calls.
+
+    Finalization has a few nested calls (metadata and section citation repair).
+    Rebuilding a tiny ``configurable`` mapping for those calls used to drop
+    ``disable_private_cot`` and the hard timeout inherited from ``main.py``,
+    silently re-enabling the slow private pass at the end of a run.  Copy the
+    parent config and only fill the helper-specific values that are missing.
+    """
+    result: dict[str, Any] = dict(parent_config) if isinstance(parent_config, dict) else {}
+    raw_configurable = result.get("configurable", {})
+    configurable = dict(raw_configurable) if isinstance(raw_configurable, dict) else {}
+    configurable.setdefault("logger", logger)
+    if workspace is not None:
+        configurable.setdefault("workspace", workspace)
+    result["configurable"] = configurable
+    return result  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -72,9 +100,43 @@ def _extract_text(resp: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+                parts.append(str(block.get("text", "") or ""))
+            elif block is not None:
+                # A few OpenAI-compatible gateways return lightweight block
+                # objects (or scalar values) instead of dictionaries.  Do
+                # not let ``"\n".join`` turn that protocol quirk into a
+                # second terminal exception.
+                block_text = getattr(block, "text", None)
+                if block_text is not None:
+                    parts.append(str(block_text))
         return "\n".join(parts)
-    return content
+    return str(content or "")
+
+
+def _plan_to_dict(value: Any) -> dict[str, Any]:
+    """Serialize a plan without assuming a particular Pydantic generation.
+
+    Provider adapters and tests sometimes return an already-materialized
+    mapping instead of a ``ResearchPlan`` instance.  Calling ``model_dump``
+    unconditionally on that value was one of the historical causes of a
+    terminal ``AttributeError`` in the finalizer.  Keep the normal Pydantic
+    path, while accepting mappings and legacy ``dict()`` models as well.
+    """
+    if isinstance(value, dict):
+        return dict(value)
+    dumper = getattr(value, "model_dump", None)
+    if callable(dumper):
+        dumped = dumper()
+        if isinstance(dumped, dict):
+            return dumped
+    legacy = getattr(value, "dict", None)
+    if callable(legacy):
+        dumped = legacy()
+        if isinstance(dumped, dict):
+            return dumped
+    raise TypeError(
+        f"finalizer expected a ResearchPlan or mapping, got {type(value).__name__}"
+    )
 
 
 def _extract_json(text: str) -> str:
@@ -109,10 +171,29 @@ def _parse_draft_sections(draft: str) -> list[dict[str, str]]:
     decision/roadmap structure. If the draft only has one top-level title,
     fall back to the older ``##`` section split.
     """
-    top_level = _filter_draft_sections(_split_markdown_sections(draft, level=1))
+    raw = str(draft or "").strip()
+    top_level = _filter_draft_sections(_split_markdown_sections(raw, level=1))
     if len(top_level) >= 3:
         return top_level
-    return _filter_draft_sections(_split_markdown_sections(draft, level=2))
+    second_level = _filter_draft_sections(_split_markdown_sections(raw, level=2))
+    if second_level:
+        return second_level
+    if top_level:
+        return top_level
+    return _fallback_unsectioned_draft(raw)
+
+
+def _fallback_unsectioned_draft(draft: str) -> list[dict[str, str]]:
+    content = str(draft or "").strip()
+    if len(content) < MIN_SECTION_CONTENT_CHARS:
+        return []
+    title = "Research Synthesis"
+    for line in content.splitlines():
+        match = _HEADING_RE.match(line)
+        if match:
+            title = match.group(2).strip().rstrip("#").strip() or title
+            break
+    return [{"title": title, "content": content}]
 
 
 def _split_markdown_sections(draft: str, *, level: int) -> list[dict[str, str]]:
@@ -245,11 +326,16 @@ async def _ground_sections_with_evidence(
     state: dict[str, Any],
     llm: Any,
     logger: RunLogger,
+    runtime_config: RunnableConfig | None = None,
 ) -> list[dict[str, str]]:
     """Rewrite weak sections so evidence appears in section body reasoning."""
     evidence_table = [
         item for item in state.get("evidence_table", []) or []
-        if isinstance(item, dict) and item.get("eid")
+        if (
+            isinstance(item, dict)
+            and item.get("eid")
+            and evidence_is_admissible(item)
+        )
     ]
     if not sections or not evidence_table:
         return sections
@@ -258,6 +344,7 @@ async def _ground_sections_with_evidence(
     used: set[str] = set()
     repaired: list[str] = []
     failed: list[str] = []
+    preserved: list[str] = []
     grounded: list[dict[str, str]] = []
 
     for index, section in enumerate(sections):
@@ -284,6 +371,7 @@ async def _ground_sections_with_evidence(
             selected,
             state,
             logger,
+            runtime_config=runtime_config,
         )
         new_cited = set(_native_content_citations(new_content))
         selected_ids = {
@@ -294,7 +382,26 @@ async def _ground_sections_with_evidence(
         if new_cited & selected_ids:
             repaired.append(title or f"section {index + 1}")
             used |= new_cited
-            grounded.append({**section, "content": new_content})
+            if _rewrite_loses_substantial_content(content, new_content):
+                augmented = _append_native_evidence_sentence(content, selected)
+                augmented_cited = set(_native_content_citations(augmented))
+                if augmented_cited & selected_ids:
+                    preserved.append(title or f"section {index + 1}")
+                    used |= augmented_cited
+                    grounded.append({**section, "content": augmented})
+                else:
+                    grounded.append({**section, "content": new_content})
+            else:
+                grounded.append({**section, "content": new_content})
+            continue
+
+        augmented = _append_native_evidence_sentence(content, selected)
+        augmented_cited = set(_native_content_citations(augmented))
+        if augmented_cited & selected_ids:
+            repaired.append(title or f"section {index + 1}")
+            preserved.append(title or f"section {index + 1}")
+            used |= augmented_cited
+            grounded.append({**section, "content": augmented})
         else:
             failed.append(title or f"section {index + 1}")
             used |= cited
@@ -307,6 +414,16 @@ async def _ground_sections_with_evidence(
             sections=repaired,
             total_sections=len(sections),
             evidence_pool=len(all_eids),
+        )
+    if preserved:
+        logger.log_event(
+            "finalize_section_citations",
+            "preserved_long_content",
+            sections=preserved,
+            message=(
+                "Preserved original section text and appended native evidence "
+                "citations because model rewrite was too short."
+            ),
         )
     if failed:
         logger.log_event(
@@ -321,6 +438,51 @@ async def _ground_sections_with_evidence(
     return grounded
 
 
+def _rewrite_loses_substantial_content(original: str, rewritten: str) -> bool:
+    original_len = len(str(original or "").strip())
+    if original_len < _SECTION_REWRITE_PRESERVE_MIN_CHARS:
+        return False
+    rewritten_len = len(str(rewritten or "").strip())
+    return rewritten_len < int(original_len * _SECTION_REWRITE_MIN_RETENTION_RATIO)
+
+
+def _append_native_evidence_sentence(
+    content: str,
+    evidence_pack: list[dict[str, Any]],
+) -> str:
+    refs: list[str] = []
+    for item in evidence_pack[:3]:
+        eid = str(item.get("eid") or "").strip()
+        if not eid:
+            continue
+        label = _compact_inline(
+            item.get("title")
+            or item.get("claim")
+            or item.get("snippet")
+            or eid,
+            limit=120,
+        )
+        refs.append(f"{label} [{eid}]")
+    if not refs:
+        return content
+    sentence = (
+        "The evidence basis for this section includes "
+        + "; ".join(refs)
+        + "."
+    )
+    body = str(content or "").rstrip()
+    return f"{body}\n\n{sentence}" if body else sentence
+
+
+def _compact_inline(value: Any, *, limit: int) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip().strip(".")
+    if not text:
+        return "the cited source"
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "..."
+
+
 def _select_section_evidence(
     title: str,
     content: str,
@@ -329,7 +491,6 @@ def _select_section_evidence(
     *,
     index: int,
     limit: int = 3,
-    fallback: bool = True,
 ) -> list[dict[str, Any]]:
     section_tokens = _keyword_tokens(f"{title}\n{content}")
     scored: list[tuple[float, int, dict[str, Any]]] = []
@@ -347,12 +508,7 @@ def _select_section_evidence(
         scored.append((float(overlap * 10 + novelty), pos, item))
 
     scored.sort(key=lambda row: row[0], reverse=True)
-    selected = [item for _, _, item in scored[:limit]]
-    if selected:
-        return selected
-    if fallback:
-        return _round_robin_evidence(evidence_table, used, index=index, limit=limit)
-    return []
+    return [item for _, _, item in scored[:limit]]
 
 
 def _build_section_evidence_pack(
@@ -373,7 +529,6 @@ def _build_section_evidence_pack(
         used,
         index=index,
         limit=_SECTION_REWRITE_MIN_EVIDENCE,
-        fallback=False,
     )
     selected: list[dict[str, Any]] = []
     selected_ids: set[str] = set()
@@ -398,16 +553,8 @@ def _build_section_evidence_pack(
             used | selected_ids,
             index=index,
             limit=limit - len(selected),
-            fallback=False,
         )
         _add(cross)
-    if len(selected) < _SECTION_REWRITE_MIN_EVIDENCE:
-        _add(_round_robin_evidence(
-            evidence_table,
-            used | selected_ids,
-            index=index,
-            limit=limit - len(selected),
-        ))
     return selected[:limit]
 
 
@@ -492,6 +639,8 @@ async def _rewrite_section_with_native_evidence(
     evidence_pack: list[dict[str, Any]],
     state: dict[str, Any],
     logger: RunLogger,
+    *,
+    runtime_config: RunnableConfig | None = None,
 ) -> str:
     prompt = _build_section_rewrite_prompt(title, content, evidence_pack, state)
     try:
@@ -501,7 +650,7 @@ async def _rewrite_section_with_native_evidence(
             messages,
             stage="finalize_section_rewrite",
             agent="finalizer",
-            config={"configurable": {"logger": logger}},
+            config=_subcall_config(runtime_config, logger=logger),
             output_contract="rewritten section body with native [E###] citations",
         )
     except Exception as exc:
@@ -586,28 +735,6 @@ def _keyword_tokens(text: str) -> set[str]:
         for pair in zip(cjk_chars, cjk_chars[1:])
     }
     return ascii_tokens | cjk_bigrams
-
-
-def _round_robin_evidence(
-    evidence_table: list[dict[str, Any]],
-    used: set[str],
-    *,
-    index: int,
-    limit: int = 3,
-) -> list[dict[str, Any]]:
-    if not evidence_table:
-        return []
-
-    unused = [
-        item for item in evidence_table
-        if str(item.get("eid") or "") not in used
-    ]
-    pool = unused or evidence_table
-    start = (index * limit) % len(pool)
-    selected: list[dict[str, Any]] = []
-    for offset in range(min(limit, len(pool))):
-        selected.append(pool[(start + offset) % len(pool)])
-    return selected
 
 
 def _metadata_fallback(
@@ -809,12 +936,14 @@ async def _generate_metadata(
     section_titles: list[str],
     logger: RunLogger,
     workspace: Any | None = None,
+    *,
+    runtime_config: RunnableConfig | None = None,
 ) -> dict[str, Any]:
     """Ask LLM to generate only short metadata fields (no section content)."""
     evidence_compact = format_evidence_compact(state.get("evidence_table", []))
     evidence_text = format_evidence_table(state.get("evidence_table", []))
     titles_text = "\n".join(f"  {i+1}. {t}" for i, t in enumerate(section_titles))
-    draft = state.get("draft", "")
+    draft = str(state.get("draft", "") or "")
     draft_summary = draft[:DRAFT_SUMMARY_MAX_CHARS].replace("\n", " ").strip()
 
     variables = {
@@ -839,7 +968,11 @@ async def _generate_metadata(
         messages,
         stage="finalize_meta",
         agent="finalizer",
-        config={"configurable": {"logger": logger, "workspace": workspace}},
+        config=_subcall_config(
+            runtime_config,
+            logger=logger,
+            workspace=workspace,
+        ),
         output_contract="valid JSON metadata fields only",
     )
     raw = _extract_text(resp)
@@ -849,15 +982,23 @@ async def _generate_metadata(
     except ValueError as e:
         logger.log_event("finalize_meta", "error", error=str(e))
         raise
+    if not isinstance(meta, dict):
+        raise ValueError(
+            f"finalize_meta returned {type(meta).__name__}; expected a JSON object"
+        )
 
     # Validate minimum lengths
-    if len(meta.get("research_question", "")) < MIN_RESEARCH_QUESTION_CHARS:
+    research_question = str(meta.get("research_question", "") or "")
+    executive_summary = str(meta.get("executive_summary", "") or "")
+    meta["research_question"] = research_question
+    meta["executive_summary"] = executive_summary
+    if len(research_question) < MIN_RESEARCH_QUESTION_CHARS:
         meta["research_question"] = f"关于{state.get('topic', '未知主题')}的核心研究问题与技术挑战分析"
-    if len(meta.get("executive_summary", "")) < MIN_EXECUTIVE_SUMMARY_CHARS:
+    if len(executive_summary) < MIN_EXECUTIVE_SUMMARY_CHARS:
         logger.log_event("finalize_meta", "warning",
                          msg="executive_summary too short, will pad from draft")
         # Pad from draft intro
-        draft_intro = state.get("draft", "")[:DRAFT_INTRO_MAX_CHARS].replace("\n", " ").strip()
+        draft_intro = str(state.get("draft", "") or "")[:DRAFT_INTRO_MAX_CHARS].replace("\n", " ").strip()
         meta["executive_summary"] = (
             meta.get("executive_summary", "") + " " + draft_intro
         )
@@ -873,12 +1014,18 @@ async def finalize_node(
     state: PipelineState,
     config: RunnableConfig,
 ) -> dict[str, Any]:
-    logger: RunLogger = config["configurable"]["logger"]
+    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+    configurable = configurable if isinstance(configurable, dict) else {}
+    logger: RunLogger = configurable.get("logger")
+    if logger is None:
+        # Standalone/unit invocations may omit the runtime logger; the normal
+        # CLI supplies one through ``configurable``.
+        logger = RunLogger()
     draft = state.get("draft", "")
     workspace = None
 
     try:
-        workspace = config["configurable"].get("workspace")
+        workspace = configurable.get("workspace")
         if workspace:
             from src.model_selection import append_selection_to_config, select_llm_for_stage
             selection = select_llm_for_stage(workspace, "finalize", config)
@@ -889,14 +1036,19 @@ async def finalize_node(
 
         # --- Try programmatic approach first ---
         sections = _parse_draft_sections(draft)
-        if len(sections) >= 4:
+        if len(sections) >= _PROGRAMMATIC_MIN_SECTIONS:
             try:
                 plan = await _finalize_programmatic(
-                    llm, state, sections, logger, workspace,
+                    llm,
+                    state,
+                    sections,
+                    logger,
+                    workspace,
+                    runtime_config=config,
                 )
                 logger.log_event("finalizer", "ok", method="programmatic",
                                  section_count=len(sections))
-                return _final_plan_result(plan.model_dump(), workspace)
+                return _final_plan_result(_plan_to_dict(plan), workspace)
             except Exception as exc:
                 logger.log_event("finalizer", "programmatic_failed",
                                  error=f"{type(exc).__name__}: {exc}")
@@ -906,10 +1058,16 @@ async def finalize_node(
                 })
         else:
             logger.log_event("finalizer", "skip_programmatic",
-                             reason=f"only {len(sections)} sections parsed (need >= 4)")
+                             reason="no durable draft sections parsed")
 
         # --- Fallback: full LLM approach ---
-        return await _finalize_llm_full(state, llm, logger, workspace)
+        return await _finalize_llm_full(
+            state,
+            llm,
+            logger,
+            workspace,
+            runtime_config=config,
+        )
     except Exception:
         logger.log_event("finalizer", "all_methods_failed", msg="using minimal fallback")
         fallback = _finalize_minimal_fallback(state)
@@ -926,7 +1084,12 @@ def _final_plan_result(
     result: dict[str, Any] = {"final_plan": plan}
     if workspace:
         from src.workspace.patches import build_final_plan_patch
-        iteration = int(workspace.get("run", {}).get("iteration", 0))
+        run = workspace.get("run", {}) if isinstance(workspace, dict) else {}
+        run = run if isinstance(run, dict) else {}
+        try:
+            iteration = max(0, int(run.get("iteration", 0) or 0))
+        except (TypeError, ValueError):
+            iteration = 0
         result["_workspace_patches"] = [
             build_final_plan_patch(workspace, plan=plan, iteration=iteration)
         ]
@@ -939,12 +1102,25 @@ async def _finalize_programmatic(
     sections: list[dict[str, str]],
     logger: RunLogger,
     workspace: Any | None = None,
+    *,
+    runtime_config: RunnableConfig | None = None,
 ) -> ResearchPlan:
     """Build ResearchPlan with programmatic content + LLM metadata."""
     section_titles = [s["title"] for s in sections]
 
-    # Step 1: Ensure body-native section citations, then extract key findings.
-    sections = await _ground_sections_with_evidence(sections, state, llm, logger)
+    # Step 1: Preserve draft-authored evidence assignments. Finalization runs
+    # after claim verification, so introducing a new EID here would bypass the
+    # verifier. Uncited sections remain uncited and are routed back to draft by
+    # the coverage gate instead of being patched with guessed evidence.
+    sections = [
+        {
+            **section,
+            "content": _strip_section_evidence_lines(
+                str(section.get("content") or "")
+            ),
+        }
+        for section in sections
+    ]
     for sec in sections:
         sec["key_findings"] = _extract_key_findings(sec["content"])
 
@@ -952,7 +1128,14 @@ async def _finalize_programmatic(
     # section content are already deterministic, so metadata failures should
     # not fail the whole research run.
     try:
-        meta = await _generate_metadata(llm, state, section_titles, logger, workspace)
+        meta = await _generate_metadata(
+            llm,
+            state,
+            section_titles,
+            logger,
+            workspace,
+            runtime_config=runtime_config,
+        )
     except Exception as exc:
         logger.log_event(
             "finalize_meta",
@@ -1013,13 +1196,18 @@ async def _invoke_and_parse(
     *,
     workspace: Any | None = None,
     stage: str = "finalize",
+    runtime_config: RunnableConfig | None = None,
 ) -> ResearchPlan:
     resp = await ainvoke_with_private_cot(
         llm,
         messages,
         stage=stage,
         agent="finalizer",
-        config={"configurable": {"logger": logger, "workspace": workspace}},
+        config=_subcall_config(
+            runtime_config,
+            logger=logger,
+            workspace=workspace,
+        ),
         output_contract="valid ResearchPlan JSON matching schema",
     )
     raw = _extract_text(resp)
@@ -1038,6 +1226,8 @@ async def _finalize_llm_full(
     llm: Any,
     logger: RunLogger,
     workspace: Any | None = None,
+    *,
+    runtime_config: RunnableConfig | None = None,
 ) -> dict[str, Any]:
     """Original full-LLM finalize: ask model to produce entire JSON."""
     schema = ResearchPlan.model_json_schema()
@@ -1066,10 +1256,17 @@ async def _finalize_llm_full(
     # Attempt 1
     first_err_str = ""
     try:
-        plan = await _invoke_and_parse(llm, messages, logger, 1, workspace=workspace)
+        plan = await _invoke_and_parse(
+            llm,
+            messages,
+            logger,
+            1,
+            workspace=workspace,
+            runtime_config=runtime_config,
+        )
         plan = _post_process(plan, state, logger, draft_manifest)
         logger.log_event("finalizer", "ok", method="llm_full", attempt=1)
-        return _final_plan_result(plan.model_dump(), workspace)
+        return _final_plan_result(_plan_to_dict(plan), workspace)
     except Exception as exc:
         first_err_str = str(exc)
         logger.log_event("finalizer", "retry", attempt=1, error=first_err_str)
@@ -1093,10 +1290,11 @@ async def _finalize_llm_full(
         2,
         workspace=workspace,
         stage="finalize_repair",
+        runtime_config=runtime_config,
     )
     plan = _post_process(plan, state, logger, draft_manifest)
     logger.log_event("finalizer", "ok", method="llm_full", attempt=2)
-    return _final_plan_result(plan.model_dump(), workspace)
+    return _final_plan_result(_plan_to_dict(plan), workspace)
 
 
 # ---------------------------------------------------------------------------
@@ -1109,11 +1307,17 @@ def _post_process(
     logger: RunLogger,
     draft_manifest: list[str] | None = None,
 ) -> ResearchPlan:
+    # Keep this boundary tolerant of adapter/test doubles that return a raw
+    # mapping.  The rest of the post-processing code intentionally works with
+    # typed section/source objects, so normalize once here and fail through
+    # the caller's deterministic fallback if the mapping is malformed.
+    if not isinstance(plan, ResearchPlan):
+        plan = ResearchPlan.model_validate(_plan_to_dict(plan))
     plan.generated_at = utc_now()
     _repair_short_final_plan_sections(plan, logger)
 
     # 1. Collect all [E###] IDs referenced in the plan
-    plan_text = plan.model_dump_json()
+    plan_text = json.dumps(_plan_to_dict(plan), ensure_ascii=False, default=str)
     cited_ids = extract_evidence_ids(plan_text)
 
     # 1b. Restore draft citations lost during programmatic conversion.
@@ -1132,27 +1336,42 @@ def _post_process(
 
     # 2. Build evidence lookup
     evidence_by_id: dict[str, dict] = {}
-    for item in state.get("evidence_table", []):
-        evidence_by_id[item["eid"]] = item
+    raw_evidence = state.get("evidence_table", []) if isinstance(state, dict) else []
+    if not isinstance(raw_evidence, (list, tuple)):
+        raw_evidence = []
+    for item in raw_evidence:
+        if not isinstance(item, dict):
+            continue
+        eid = str(item.get("eid") or "").strip()
+        if eid:
+            evidence_by_id[eid] = item
 
     # 3. Split into mapped (has URL) vs unmapped
     mapped_ids = [
         eid for eid in cited_ids
-        if eid in evidence_by_id and evidence_by_id[eid].get("url")
+        if (
+            eid in evidence_by_id
+            and evidence_by_id[eid].get("url")
+            and evidence_is_admissible(evidence_by_id[eid])
+        )
     ]
     unmapped_ids = [
         eid for eid in cited_ids
-        if eid not in evidence_by_id or not evidence_by_id[eid].get("url")
+        if eid not in mapped_ids
     ]
 
     logger.log_event(
-        "citation_gate", "ok",
+        "citation_gate", "ok" if not unmapped_ids else "warning",
         cited=len(cited_ids),
         mapped=len(mapped_ids),
         unmapped=len(unmapped_ids),
         unmapped_ids=unmapped_ids[:20],
-        evidence_table_size=len(state.get("evidence_table", [])),
-        raw_sources_size=len(state.get("sources", [])),
+        evidence_table_size=len(raw_evidence),
+        raw_sources_size=(
+            len(state.get("sources", []))
+            if isinstance(state.get("sources", []), (list, tuple))
+            else 0
+        ),
     )
 
     # 4. Build sources from cited evidence with URLs
@@ -1177,10 +1396,15 @@ def _post_process(
     # 5. Backfill from raw search results if cited evidence yielded < 3 sources.
     # This ensures the report always has a minimum references section.
     if len(built_sources) < 3:
-        for s in state.get("sources", []):
+        raw_sources = state.get("sources", []) if isinstance(state, dict) else []
+        if not isinstance(raw_sources, (list, tuple)):
+            raw_sources = []
+        for s in raw_sources:
             if len(built_sources) >= 3:
                 break
             if not isinstance(s, dict):
+                continue
+            if not evidence_is_admissible(s):
                 continue
             url = str(s.get("url") or "").strip()
             if not url or url in seen_urls:
@@ -1273,13 +1497,78 @@ def _safe_source_title(title: Any, url: str, fallback_label: str) -> str:
 
 
 def _build_snippet(item: dict, eid: str) -> str:
-    parts = []
-    if item.get("snippet"):
-        parts.append(item["snippet"][:SNIPPET_MAX_CHARS])
-    elif item.get("claim"):
-        parts.append(item["claim"][:SNIPPET_MAX_CHARS])
+    parts: list[str] = []
+    snippet = str(item.get("snippet") or "")
+    claim = str(item.get("claim") or "")
+    if snippet:
+        parts.append(snippet[:SNIPPET_MAX_CHARS])
+    elif claim:
+        parts.append(claim[:SNIPPET_MAX_CHARS])
     parts.append(f"[{eid}]")
     return " ".join(parts)
+
+
+def _fallback_sources_from_state(state: dict[str, Any]) -> list[Source]:
+    """Return only real, admissible sources already collected in the run.
+
+    The emergency finalizer may produce a diagnostic candidate, but it must
+    never invent citations to configuration files (or expose a local ``.env``
+    path) merely to satisfy the ``sources`` field.  If no trustworthy source
+    exists, an empty list is intentional and the publication gate keeps the
+    candidate out of the public output.
+    """
+    if not isinstance(state, dict):
+        return []
+
+    candidates: list[tuple[Any, Any, Any, str]] = []
+    evidence = state.get("evidence_table", [])
+    if isinstance(evidence, (list, tuple)):
+        for item in evidence:
+            if not isinstance(item, dict) or not evidence_is_admissible(item):
+                continue
+            eid = str(item.get("eid") or "fallback").strip()
+            candidates.append(
+                (
+                    item.get("title") or item.get("claim"),
+                    item.get("url"),
+                    _build_snippet(item, eid),
+                    eid,
+                )
+            )
+
+    raw_sources = state.get("sources", [])
+    if isinstance(raw_sources, (list, tuple)):
+        for item in raw_sources:
+            if not isinstance(item, dict) or not evidence_is_admissible(item):
+                continue
+            candidates.append(
+                (
+                    item.get("title") or item.get("claim"),
+                    item.get("url"),
+                    item.get("snippet") or item.get("claim"),
+                    "raw-fallback",
+                )
+            )
+
+    sources: list[Source] = []
+    seen_urls: set[str] = set()
+    for title, url, snippet, label in candidates:
+        safe_url = str(url or "").strip()
+        if not safe_url or safe_url in seen_urls:
+            continue
+        source = _build_source(
+            title=title,
+            url=safe_url,
+            snippet=snippet,
+            fallback_label=label,
+        )
+        if source is None:
+            continue
+        sources.append(source)
+        seen_urls.add(safe_url)
+        if len(sources) >= 10:
+            break
+    return sources
 
 
 def _finalize_minimal_fallback(state: dict[str, Any]) -> dict[str, Any]:
@@ -1320,7 +1609,7 @@ def _finalize_minimal_fallback(state: dict[str, Any]) -> dict[str, Any]:
                 content=s["content"],
                 key_findings=[],
             )
-            for s in sections[:6]
+            for s in sections
         ],
         challenges=[
             Challenge(
@@ -1351,10 +1640,6 @@ def _finalize_minimal_fallback(state: dict[str, Any]) -> dict[str, Any]:
                 priority="中优先级"
             )
         ],
-        sources=[
-            Source(title="配置文档", url="file://providers.json", snippet="模型配置参考文件，包含所有 provider 定义"),
-            Source(title="环境变量", url="file://.env", snippet="API 密钥和端点配置文件"),
-            Source(title="项目文档", url="file://README.md", snippet="项目使用说明和配置指南")
-        ],
+        sources=_fallback_sources_from_state(state),
     )
-    return {"final_plan": plan.model_dump()}
+    return {"final_plan": _plan_to_dict(plan)}

@@ -23,6 +23,17 @@ _ACTION_FOR_ATTRIBUTION = {
 }
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_sequence(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 def build_attribution_audit(
     workspace: WorkspaceState,
     quality: dict[str, Any] | None = None,
@@ -30,8 +41,12 @@ def build_attribution_audit(
     max_items: int = 12,
 ) -> dict[str, Any]:
     """Build a compact public attribution audit for active issues."""
-    issues = workspace.get("issues", {}) or {}
-    quality = quality or workspace.get("quality", {}) or {}
+    workspace = workspace if isinstance(workspace, dict) else {}  # type: ignore[assignment]
+    max_items = max(0, _safe_int(max_items, 12))
+    issues_raw = workspace.get("issues", {})
+    issues = issues_raw if isinstance(issues_raw, dict) else {}
+    quality = quality if isinstance(quality, dict) else workspace.get("quality", {})
+    quality = quality if isinstance(quality, dict) else {}
     items: list[dict[str, Any]] = []
     for issue in issues.values():
         if not isinstance(issue, dict):
@@ -55,7 +70,7 @@ def build_attribution_audit(
 
     return {
         "schema_version": 1,
-        "workspace_version": int(workspace.get("version", 0) or 0),
+        "workspace_version": _safe_int(workspace.get("version", 0), 0),
         "item_count": len(items),
         "items": items,
         "recommended_actions": recommended_actions,
@@ -66,21 +81,31 @@ def compact_attribution_audit(audit: dict[str, Any], *, max_items: int = 5) -> d
     """Return a controller-history-safe attribution summary."""
     if not isinstance(audit, dict):
         return {}
+    max_items = max(0, _safe_int(max_items, 5))
+    recommendations = audit.get("recommended_actions", [])
+    recommendations = recommendations if isinstance(recommendations, (list, tuple)) else []
+    raw_items = audit.get("items", [])
+    raw_items = raw_items if isinstance(raw_items, (list, tuple)) else []
+    def _synthesis(item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            return {}
+        value = item.get("synthesis")
+        return value if isinstance(value, dict) else {}
     return {
         "schema_version": audit.get("schema_version", 1),
         "workspace_version": audit.get("workspace_version", 0),
         "item_count": audit.get("item_count", 0),
-        "recommended_actions": audit.get("recommended_actions", [])[:5],
+        "recommended_actions": list(recommendations)[:5],
         "items": [
             {
                 "issue_id": item.get("issue_id", ""),
                 "target_id": item.get("target_id", ""),
-                "attribution": (item.get("synthesis") or {}).get("attribution", ""),
-                "recommended_action": (item.get("synthesis") or {}).get("recommended_action", ""),
-                "confidence": (item.get("synthesis") or {}).get("confidence", ""),
+                "attribution": _synthesis(item).get("attribution", ""),
+                "recommended_action": _synthesis(item).get("recommended_action", ""),
+                "confidence": _synthesis(item).get("confidence", ""),
                 "bias_warning": item.get("bias_warning", ""),
             }
-            for item in (audit.get("items", []) or [])[:max_items]
+            for item in raw_items[:max_items]
             if isinstance(item, dict)
         ],
     }
@@ -92,7 +117,9 @@ def preferred_action(
 ) -> str:
     """Return the highest-priority audit recommendation allowed by controller."""
     allowed_set = set(allowed)
-    for action in audit.get("recommended_actions", []) or []:
+    raw_actions = audit.get("recommended_actions", []) if isinstance(audit, dict) else []
+    raw_actions = raw_actions if isinstance(raw_actions, (list, tuple)) else []
+    for action in raw_actions:
         action = str(action or "")
         if action in allowed_set:
             return action
@@ -131,8 +158,11 @@ def _attribution_for_issue(
     elif issue_type == "verification_partial_support":
         actor_view = "insufficient_source_detail"
         observer_view = "overbroad_claim"
-        attribution = "mixed"
-        rationale = "Evidence partially supports the claim; narrow wording or add stronger evidence."
+        attribution = "draft_reasoning_error"
+        rationale = (
+            "Evidence only partially supports the claim; narrow or remove the "
+            "claim before finalization, or add directly supporting evidence."
+        )
     elif issue_type == "review_evidence_concern":
         actor_view = "evidence_context_unclear"
         observer_view = "citation_quality_problem"
@@ -143,6 +173,12 @@ def _attribution_for_issue(
         observer_view = "report_or_draft_omission"
         attribution = "report_gap"
         rationale = "Review found missing coverage; add report coverage before final synthesis."
+    elif issue_type == "report_generation_failed":
+        actor_view = "provider_empty_or_failed_response"
+        observer_view = "report_artifact_not_created"
+        attribution = "report_gap"
+        rationale = "A required perspective report did not produce usable text; retry report generation with provider fallback."
+        confidence = "high"
     elif issue_type == "merge_conflict":
         actor_view = "concurrent_workspace_change"
         observer_view = "stale_write_attempt"
@@ -180,7 +216,12 @@ def _quality_attributions(
     max_items: int,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    blockers = set(quality.get("blockers") or [])
+    raw_blockers = quality.get("blockers", []) if isinstance(quality, dict) else []
+    blockers = (
+        {str(item) for item in raw_blockers if item is not None}
+        if isinstance(raw_blockers, (list, tuple, set))
+        else set()
+    )
     if "thin_reports" in blockers:
         items.append(_quality_item(
             workspace,
@@ -199,7 +240,19 @@ def _quality_attributions(
             actor_view="weak_available_evidence",
             observer_view="poor_citation_selection",
         ))
-    if quality.get("total_evidence", 0) < 3:
+    if "invalid_final_plan_citations" in blockers:
+        items.append(_quality_item(
+            workspace,
+            quality,
+            attribution="draft_reasoning_error",
+            rationale=(
+                "The final plan cites missing or non-citable evidence; remove or "
+                "replace those claim-citation pairs before finalization."
+            ),
+            actor_view="citation_rejected_by_source_gate",
+            observer_view="invalid_final_citation_selection",
+        ))
+    if _safe_int(quality.get("total_evidence", 0), 0) < 3:
         items.append(_quality_item(
             workspace,
             quality,
@@ -244,7 +297,7 @@ def _item(
             "public_rationale": rationale,
             "evidence_ids": evidence_ids[:8],
             "target_summary": target_summary,
-            "quality_blockers": quality.get("blockers", [])[:8],
+            "quality_blockers": _safe_sequence(quality.get("blockers", [])),
         },
     }
 
@@ -259,11 +312,13 @@ def _quality_item(
     observer_view: str,
 ) -> dict[str, Any]:
     action = _ACTION_FOR_ATTRIBUTION.get(attribution, "review")
+    run = workspace.get("run", {}) if isinstance(workspace, dict) else {}
+    run = run if isinstance(run, dict) else {}
     return {
         "issue_id": "",
         "issue_type": "quality_blocker",
         "target_type": "workspace",
-        "target_id": str(workspace.get("run", {}).get("run_id") or "workspace"),
+        "target_id": str(run.get("run_id") or "workspace"),
         "severity": "warning",
         "actor_view": actor_view,
         "observer_view": observer_view,
@@ -275,7 +330,7 @@ def _quality_item(
             "public_rationale": rationale,
             "evidence_ids": [],
             "target_summary": "",
-            "quality_blockers": quality.get("blockers", [])[:8],
+            "quality_blockers": _safe_sequence(quality.get("blockers", [])),
         },
     }
 
@@ -290,10 +345,11 @@ def _evidence_ids(issue: dict[str, Any], metadata: dict[str, Any]) -> list[str]:
 
 
 def _target_summary(workspace: WorkspaceState, target_id: str) -> str:
+    workspace = workspace if isinstance(workspace, dict) else {}  # type: ignore[assignment]
     if not target_id:
         return ""
     for collection_name in ("sections", "artifacts"):
-        collection = workspace.get(collection_name, {}) or {}
+        collection = workspace.get(collection_name, {})
         item = collection.get(target_id) if isinstance(collection, dict) else None
         if isinstance(item, dict):
             content = item.get("summary") or item.get("content") or ""

@@ -36,6 +36,23 @@ def apply_config_patch(
     if not target:
         return {"configuration": configuration}
 
+    if not _scope_patch_allowed(active, patch):
+        rejected = dict(patch)
+        rejected["status"] = "rejected_scope"
+        rejected["rejection_reason"] = (
+            "The declared primary research scope is immutable; this patch would "
+            "broaden or disable the scope guard."
+        )
+        history.append(rejected)
+        return {
+            "configuration": configuration,
+            "messages": [{
+                "role": "configurator",
+                "content": rejected["rejection_reason"],
+                "patch": rejected,
+            }],
+        }
+
     _apply(active, full_path, operation, value)
     history.append(patch)
     return {
@@ -46,6 +63,54 @@ def apply_config_patch(
             "patch": patch,
         }],
     }
+
+
+def _scope_patch_allowed(active: dict[str, Any], patch: ConfigPatch) -> bool:
+    """Prevent runtime patches from disabling or bypassing a hard scope.
+
+    The guard is intentionally conservative only for the fields that can
+    expand retrieval. Projects without ``scope_policy.enforce_query_scope``
+    retain the historical patch behavior.
+    """
+    policy = active.get("scope_policy")
+    if not isinstance(policy, dict) or not bool(policy.get("enforce_query_scope")):
+        return True
+
+    target = str(patch.get("target") or "").strip()
+    path = str(patch.get("path") or "").strip().strip(".")
+    if target == "scope_policy":
+        return False
+    if target != "search":
+        return True
+
+    # A fallback URL has no query context and cannot be audited as in-scope at
+    # patch time. Keep fallback sources project-authored instead.
+    if path == "fallback_sources" or path.startswith("fallback_sources."):
+        return False
+    if path != "enrichment_queries" and not path.startswith("enrichment_queries."):
+        return True
+
+    values = patch.get("value")
+    candidates = values if isinstance(values, list) else [values]
+    required_terms = [
+        str(item).strip().lower()
+        for item in policy.get("required_context_terms", [])
+        if str(item).strip()
+    ]
+    excluded_terms = [
+        str(item).strip().lower()
+        for item in policy.get("excluded_query_terms", [])
+        if str(item).strip()
+    ]
+    for candidate in candidates:
+        text = str(candidate or "").strip().lower()
+        if not text:
+            continue
+        has_context = any(term in text for term in required_terms)
+        has_excluded = any(term in text for term in excluded_terms)
+        if has_excluded and not has_context:
+            return False
+    return True
 
 
 def apply_config_patches(

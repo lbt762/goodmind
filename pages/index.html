@@ -1,0 +1,971 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智研引擎单次运行产出</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f7f4;
+      --surface: #ffffff;
+      --surface-soft: #eef3ef;
+      --line: #d9dfd8;
+      --line-strong: #b8c2b7;
+      --text: #172019;
+      --muted: #627165;
+      --subtle: #849188;
+      --green: #0f766e;
+      --green-soft: #dff3ef;
+      --blue: #2f5597;
+      --blue-soft: #e6ecfb;
+      --amber: #a86405;
+      --amber-soft: #fff1d2;
+      --red: #b42318;
+      --red-soft: #ffe3dd;
+      --violet: #6d4bc1;
+      --violet-soft: #eee8ff;
+      --shadow: 0 16px 38px rgba(23, 32, 25, 0.08);
+      --radius: 8px;
+      --font: Inter, "Microsoft YaHei", "PingFang SC", "Segoe UI", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-width: 320px;
+      background:
+        linear-gradient(180deg, rgba(15, 118, 110, 0.1), transparent 260px),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      letter-spacing: 0;
+    }
+
+    button {
+      font: inherit;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    .page {
+      width: min(1480px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 18px 0 30px;
+    }
+
+    .topbar {
+      display: grid;
+      grid-template-columns: minmax(240px, 1fr) auto;
+      gap: 14px;
+      align-items: center;
+      padding: 14px 0 18px;
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    p {
+      margin: 0;
+    }
+
+    h1 {
+      font-size: 24px;
+      line-height: 1.18;
+      font-weight: 780;
+    }
+
+    .top-actions,
+    .badges,
+    .filters,
+    .file-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .top-actions {
+      justify-content: flex-end;
+    }
+
+    .button,
+    .filter {
+      display: inline-flex;
+      min-height: 38px;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: 0 12px;
+      color: var(--text);
+      white-space: nowrap;
+      cursor: pointer;
+      transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+    }
+
+    .button.primary {
+      border-color: var(--green);
+      background: var(--green);
+      color: #ffffff;
+    }
+
+    .button:hover,
+    .filter:hover,
+    .tab:hover {
+      border-color: var(--green);
+      transform: translateY(-1px);
+    }
+
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 380px;
+      gap: 18px;
+      align-items: stretch;
+      margin-bottom: 18px;
+    }
+
+    .panel,
+    .hero-main,
+    .hero-side {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+
+    .hero-main {
+      min-height: 310px;
+      padding: 24px;
+      background:
+        linear-gradient(135deg, rgba(15, 118, 110, 0.12), transparent 44%),
+        linear-gradient(315deg, rgba(47, 85, 151, 0.12), transparent 42%),
+        var(--surface);
+    }
+
+    .hero-main h2 {
+      max-width: 920px;
+      margin-top: 14px;
+      font-size: clamp(30px, 4vw, 48px);
+      line-height: 1.1;
+      letter-spacing: 0;
+    }
+
+    .hero-main .summary {
+      max-width: 920px;
+      margin-top: 16px;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.78;
+    }
+
+    .eyebrow {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      color: var(--green);
+      font-size: 12px;
+      font-weight: 780;
+      text-transform: uppercase;
+    }
+
+    .pulse {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #16a085;
+      box-shadow: 0 0 0 6px rgba(22, 160, 133, 0.14);
+    }
+
+    .badges {
+      margin-top: 20px;
+    }
+
+    .badge,
+    .pill {
+      display: inline-flex;
+      min-height: 26px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 740;
+      white-space: nowrap;
+    }
+
+    .badge {
+      border: 1px solid rgba(15, 118, 110, 0.26);
+      background: rgba(255, 255, 255, 0.7);
+      color: var(--green);
+    }
+
+    .pill.ok {
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .pill.warn {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .pill.risk {
+      background: var(--red-soft);
+      color: var(--red);
+    }
+
+    .hero-side {
+      display: grid;
+      gap: 12px;
+      padding: 16px;
+    }
+
+    .run-card {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: #fbfcfb;
+      padding: 13px;
+    }
+
+    .run-card span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .run-card strong {
+      display: block;
+      margin-top: 7px;
+      overflow-wrap: anywhere;
+      font-size: 15px;
+      line-height: 1.35;
+    }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .metric {
+      min-height: 116px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      padding: 14px;
+    }
+
+    .metric span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .metric strong {
+      display: block;
+      margin-top: 10px;
+      font-size: 30px;
+      line-height: 1;
+    }
+
+    .metric small {
+      display: block;
+      margin-top: 9px;
+      color: var(--subtle);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 390px;
+      gap: 18px;
+      align-items: start;
+    }
+
+    .main,
+    .rail {
+      display: grid;
+      gap: 18px;
+    }
+
+    .panel {
+      padding: 16px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .section-head h3 {
+      font-size: 17px;
+      line-height: 1.3;
+    }
+
+    .section-head p {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(118px, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+    }
+
+    .tab {
+      min-height: 56px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: #fbfcfb;
+      padding: 10px;
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+    }
+
+    .tab.active {
+      border-color: rgba(15, 118, 110, 0.45);
+      background: var(--green-soft);
+    }
+
+    .tab strong {
+      display: block;
+      font-size: 13px;
+      line-height: 1.25;
+    }
+
+    .tab span {
+      display: block;
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.25;
+    }
+
+    .tab-panel {
+      min-height: 310px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: #fbfcfb;
+      padding: 14px;
+    }
+
+    .tab-panel h4 {
+      font-size: 16px;
+      line-height: 1.35;
+    }
+
+    .tab-panel p {
+      margin-top: 9px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.72;
+    }
+
+    .points {
+      display: grid;
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .point,
+    .review-card,
+    .file-card,
+    .timeline-item,
+    .audit-row {
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: var(--surface);
+      padding: 12px;
+    }
+
+    .point {
+      display: grid;
+      grid-template-columns: 34px minmax(0, 1fr);
+      gap: 11px;
+      align-items: start;
+    }
+
+    .num {
+      display: grid;
+      width: 34px;
+      height: 34px;
+      place-items: center;
+      border-radius: 50%;
+      background: var(--blue-soft);
+      color: var(--blue);
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .point strong,
+    .review-card h4,
+    .file-card h4,
+    .timeline-item strong,
+    .audit-row strong {
+      display: block;
+      font-size: 14px;
+      line-height: 1.35;
+    }
+
+    .point p,
+    .review-card p,
+    .file-card p,
+    .timeline-item p,
+    .audit-row p {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+
+    .review-grid,
+    .files-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .review-card {
+      min-height: 245px;
+      display: grid;
+      gap: 10px;
+      align-content: start;
+    }
+
+    .review-card .quote {
+      border-left: 3px solid var(--amber);
+      padding-left: 11px;
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .file-card {
+      display: grid;
+      gap: 10px;
+      min-height: 158px;
+    }
+
+    .file-card small {
+      color: var(--subtle);
+      overflow-wrap: anywhere;
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .file-actions {
+      align-self: end;
+    }
+
+    .file-actions .button {
+      min-height: 34px;
+      padding: 0 10px;
+      font-size: 12px;
+    }
+
+    .audit-list,
+    .timeline {
+      display: grid;
+      gap: 10px;
+    }
+
+    .audit-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 10px;
+      align-items: start;
+    }
+
+    .timeline-item {
+      display: grid;
+      grid-template-columns: 76px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+    }
+
+    .timeline-item time {
+      display: inline-flex;
+      min-height: 28px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      background: var(--violet-soft);
+      color: var(--violet);
+      font-size: 12px;
+      font-weight: 780;
+    }
+
+    .filters {
+      margin-bottom: 10px;
+    }
+
+    .filter {
+      min-height: 32px;
+      padding: 0 10px;
+      background: #fbfcfb;
+    }
+
+    .filter.active {
+      border-color: var(--green);
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .mono {
+      font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+    }
+
+    @media (max-width: 1180px) {
+      .hero,
+      .layout {
+        grid-template-columns: 1fr;
+      }
+
+      .rail {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .review-grid,
+      .files-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 820px) {
+      .page {
+        width: min(100% - 20px, 1480px);
+        padding-top: 10px;
+      }
+
+      .topbar,
+      .metrics,
+      .rail,
+      .review-grid,
+      .files-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .top-actions {
+        justify-content: flex-start;
+      }
+
+      .hero-main {
+        padding: 18px;
+      }
+
+      .tabs {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .audit-row,
+      .timeline-item {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 520px) {
+      h1 {
+        font-size: 21px;
+      }
+
+      .hero-main h2 {
+        font-size: 29px;
+      }
+
+      .tabs {
+        grid-template-columns: 1fr;
+      }
+
+      .button {
+        flex: 1 1 auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <h1>智研引擎单次运行产出</h1>
+      <div class="top-actions">
+        <a class="button" href="../projects/yf/runs/run-20260327T132537Z-2b23066e/final_plan.html">打开 HTML 报告</a>
+        <a class="button primary" href="../projects/yf/runs/run-20260327T132537Z-2b23066e/东校区创意项目智研引擎项目产品演示研究样例.pdf">打开 PDF</a>
+      </div>
+    </header>
+
+    <section class="hero" aria-label="本轮运行摘要">
+      <div class="hero-main">
+        <div class="eyebrow"><span class="pulse" aria-hidden="true"></span><span>run-20260327T132537Z-2b23066e</span></div>
+        <h2>构建面向 OJ 系统与编程竞赛的程序设计分析小模型</h2>
+        <p class="summary">本轮产出围绕“&lt;7B 参数、单机 GPU、准实时推理”的硬约束，形成一条从代码块出发，经 AST/语义分析与代码-算法-知识点知识图谱，再支撑题目难度评估、知识追踪、错误分析、可靠性评估和时序行为分析的技术路线。</p>
+        <div class="badges">
+          <span class="badge">最终报告：56,869 字节</span>
+          <span class="badge">证据总量：98</span>
+        </div>
+      </div>
+      <aside class="hero-side">
+        <div class="run-card">
+          <span>研究问题</span>
+          <strong>如何在小模型和单机 GPU 约束下，构建可解释、可部署、可扩展的 OJ 程序设计分析流水线？</strong>
+        </div>
+        <div class="run-card">
+          <span>核心结论</span>
+          <strong>采用“结构化基础设施 + 小模型 + 统计建模”的混合架构，而不是让单一代码大模型端到端完成所有任务。</strong>
+        </div>
+        <div class="run-card">
+          <span>语言路线</span>
+          <strong>方案 A 聚焦 C/C++ 高精度原型；方案 B 覆盖 C/C++、Go、Java、Python 的平台级扩展。</strong>
+        </div>
+      </aside>
+    </section>
+
+    <section class="metrics" aria-label="质量指标">
+      <div class="metric">
+        <span>证据利用率</span>
+        <strong>100%</strong>
+        <small>98 / 98 条证据被最终方案引用。</small>
+      </div>
+      <div class="metric">
+        <span>推理链检查</span>
+        <strong>通过</strong>
+        <small>chain_confidence = 1.0，error_count = 0。</small>
+      </div>
+      <div class="metric">
+        <span>来源结构</span>
+        <strong>80</strong>
+        <small>academic 来源 80 条，blog 11 条。</small>
+      </div>
+      <div class="metric">
+        <span>审查报告</span>
+        <strong>3</strong>
+        <small>证据质量、技术方案、工程落地三类审查。</small>
+      </div>
+    </section>
+
+    <div class="layout">
+      <main class="main">
+        <section class="panel" aria-label="最终方案内容">
+          <div class="section-head">
+            <div>
+              <h3>最终方案重点</h3>
+            </div>
+          </div>
+          <div class="tabs" id="tabs"></div>
+          <div class="tab-panel" id="tabPanel"></div>
+        </section>
+
+        <section class="panel" aria-label="对抗性审查">
+          <div class="section-head">
+            <div>
+              <h3>对抗性审查结论</h3>
+            </div>
+          </div>
+          <div class="review-grid">
+            <article class="review-card">
+              <span class="pill warn">证据质量</span>
+              <h4>语义边界与引用映射仍需收紧</h4>
+              <p class="quote">修订稿清除了 vLLM 吞吐量、DeepSeek-Coder 性能指标等虚假归因，但仍存在部分过度引申与张冠李戴。</p>
+              <p>建议恢复 E019、E128、E132、E141，并软化 E095、E015 等证据的强表述。</p>
+            </article>
+            <article class="review-card">
+              <span class="pill risk">技术可行性</span>
+              <h4>硬约束分析不足</h4>
+              <p class="quote">报告关注 &lt;7B、单机 GPU、准实时推理，但显存预算、延迟估算和并发容量没有被量化。</p>
+              <p>建议补充显存预算表、P50/P95 延迟估算、单 GPU QPS 上限和降级策略。</p>
+            </article>
+            <article class="review-card">
+              <span class="pill risk">工程落地</span>
+              <h4>模块接口与数据流需要明确</h4>
+              <p class="quote">混合架构包含解析、图谱、IRT、KT、小模型、复杂度预测和事件流等多个子系统，集成复杂度被低估。</p>
+              <p>建议增加系统接口与数据流规范，明确模块 I/O schema、通信协议和一致性机制。</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="产物文件">
+          <div class="section-head">
+            <div>
+              <h3>本轮产物文件</h3>
+            </div>
+          </div>
+          <div class="filters" id="fileFilters"></div>
+          <div class="files-grid" id="filesGrid"></div>
+        </section>
+      </main>
+
+      <aside class="rail">
+        <section class="panel" aria-label="验证检查">
+          <div class="section-head">
+            <div>
+              <h3>验证与覆盖</h3>
+            </div>
+          </div>
+          <div class="audit-list">
+            <div class="audit-row">
+              <div>
+                <strong>证据覆盖完整</strong>
+                <p>total_evidence = 98，cited_evidence = 98，uncited_evidence = 0。</p>
+              </div>
+              <span class="pill ok">100%</span>
+            </div>
+            <div class="audit-row">
+              <div>
+                <strong>推理链通过</strong>
+                <p>chain_confidence、evidence_coverage、grounding_score 均为 1.0。</p>
+              </div>
+              <span class="pill ok">passed</span>
+            </div>
+            <div class="audit-row">
+              <div>
+                <strong>引用相关性抽样偏低</strong>
+                <p>keyword 方法抽样 5 条，均为 low，avg_overlap = 0.018。</p>
+              </div>
+              <span class="pill warn">需复核</span>
+            </div>
+            <div class="audit-row">
+              <div>
+                <strong>验证报告识别 partial claim</strong>
+                <p>E095 的“浅层语法强于深层语义”被标为解释性总结，不宜强归因。</p>
+              </div>
+              <span class="pill warn">partial</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="生成过程">
+          <div class="section-head">
+            <div>
+              <h3>生成过程</h3>
+            </div>
+          </div>
+          <div class="timeline">
+            <div class="timeline-item">
+              <time>13:25</time>
+              <div>
+                <strong>deep_analysis query</strong>
+                <p>读取 reports 与 evidence，进入交叉引用分析。</p>
+              </div>
+            </div>
+            <div class="timeline-item">
+              <time>13:28</time>
+              <div>
+                <strong>deep_analysis synthesize</strong>
+                <p>生成 5923 words 分析，关联 E122、E153、E014。</p>
+              </div>
+            </div>
+            <div class="timeline-item">
+              <time>13:28</time>
+              <div>
+                <strong>draft conclude</strong>
+                <p>生成 11590 words 草案，引用 97 条证据。</p>
+              </div>
+            </div>
+            <div class="timeline-item">
+              <time>13:46</time>
+              <div>
+                <strong>final_plan 输出</strong>
+                <p>产出 final_plan.md、final_plan.json、final_markdown.txt 与最终 HTML/PDF。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const runBase = "../projects/yf/runs/run-20260327T132537Z-2b23066e/";
+
+    const sections = [
+      {
+        id: "architecture",
+        label: "总体架构",
+        meta: "代码块到知识图谱",
+        title: "代码块 -> 结构化特征 -> 知识图谱 -> 多任务推理",
+        text: "最终方案把 OJ 历史提交与在线新提交纳入一条统一数据流：数据接入、结构化解析、代码-算法-知识点知识图谱、多任务推理和服务部署。核心原则是让结构化解析负责确定性，小模型补充语义，统计模型负责稳定在线推理。",
+        points: [
+          ["多视图代码表示", "同时使用 token、AST、控制结构、调用关系、循环/递归模式与局部模板，降低变量名和表面风格噪声。"],
+          ["PKG 语义底座", "将 Submission、Problem、Student、AlgorithmConcept、ErrorPattern 等节点连接为可检索、可解释、可增量更新的任务型图谱。"],
+          ["五类推理头", "题目质量与难度评估、知识追踪、错误分析、可靠性评估、时序行为分析分别作为下游任务。"]
+        ]
+      },
+      {
+        id: "priorities",
+        label: "五大需求",
+        meta: "按优先级落地",
+        title: "优先级：题目逆向评估 > 知识追踪 > 错误分析 > 可靠性 > 时序行为",
+        text: "报告把高价值、低生成依赖的任务排在前面，避免第一阶段把系统成败押在小模型自由生成上。",
+        points: [
+          ["题目逆向评估", "以 IRT 为测量主干，叠加代码/图谱聚合特征，区分真正难、描述差、边界坑和区分度高等题目状态。"],
+          ["知识追踪", "从 Code-DKT 类模型起步，再引入图谱增强 KT，把每次提交映射到概念节点和错误模式节点。"],
+          ["错误与可靠性", "错误分析优先做根因解释而非补丁生成；可靠性先从复杂度风险、边界风险和 TLE/MLE/RE 风险切入。"]
+        ]
+      },
+      {
+        id: "graph",
+        label: "知识图谱",
+        meta: "基础设施模块",
+        title: "知识图谱不是附属模块，而是共享语义底座",
+        text: "如果缺少稳定的代码-算法-知识点映射，题目难度评估会退化为通过率统计，知识追踪会退化为 AC/WA 序列预测，错误分析也难以形成可解释结论。",
+        points: [
+          ["最小 Schema", "Submission/CodeBlock、Problem、Student、AlgorithmConcept、DataStructureConcept、ErrorPattern、SyntacticPattern、Language。"],
+          ["构建流程", "规则弱监督、生成候选、图一致性校验、人工抽样审核与自训练迭代，而非一次性端到端抽三元组。"],
+          ["在线策略", "离线完成图谱构建与嵌入更新，在线只检索当前提交的局部子图并做轻量推理。"]
+        ]
+      },
+      {
+        id: "model",
+        label: "小模型",
+        meta: "<7B 与单机 GPU",
+        title: "小模型只做局部生成与解释，不承担全部主推理",
+        text: "DeepSeek-Coder-6.7B 被列为优先评测候选，QLoRA/QA-LoRA 作为微调与量化基础，但最终模型选择必须由本地任务效果、显存、延迟与吞吐压测决定。",
+        points: [
+          ["职责边界", "候选概念抽取、提交差异解释、错误建议文本化、局部补全式修复提示和少量题面理解辅助。"],
+          ["候选对照", "应并行评测 CodeLlama-7B、StarCoder2-3B/7B 或其他 3B-7B 代码模型，避免单一模型假设。"],
+          ["压测要求", "显存预算、P50/P95 延迟、并发吞吐、KV cache 稳定性必须成为工程验收项。"]
+        ]
+      },
+      {
+        id: "risks",
+        label: "风险预警",
+        meta: "关键挑战",
+        title: "最大的风险不是有没有模型，而是图谱、标签、接口和资源预算能否闭环",
+        text: "最终方案明确指出，数据与系统工程是核心瓶颈：无标注知识图谱、OJ 难度标签稀缺、小模型解释幻觉、多语言 schema 粒度和单机 GPU 预算都需要分阶段验证。",
+        points: [
+          ["缺少标注图谱", "先设计小而稳的 schema 和高精度弱监督规则，再通过人工抽样与主动学习迭代。"],
+          ["工程接口缺失", "审查报告要求补充模块 I/O schema、同步/异步通信协议、数据一致性机制。"],
+          ["资源预算不足", "需优先验证 CodeKGC 候选生成的计算成本和 6.7B 推理服务与其它模块的单卡共存能力。"]
+        ]
+      },
+      {
+        id: "roadmap",
+        label: "实施建议",
+        meta: "分阶段推进",
+        title: "先图谱最小闭环和题目参数原型，再扩展到知识追踪与诊断服务",
+        text: "报告建议从最高价值和最可控的链路入手，逐步增加模型和时序数据能力，避免一开始建设过重的端到端系统。",
+        points: [
+          ["第一阶段", "构建 C/C++ 专用高精度原型，完成解析、概念候选、题目难度和质量评估的最小闭环。"],
+          ["第二阶段", "加入知识追踪和错误根因分析，统一代码到概念映射能力，减少重复建设。"],
+          ["第三阶段", "扩展多语言 schema、可靠性评估和时序行为分析，并完成线上延迟和并发压测。"]
+        ]
+      }
+    ];
+
+    const files = [
+      { type: "report", title: "最终 HTML 报告", file: "final_plan.html", desc: "本轮最终方案的浏览器版，适合直接展示和投屏。", size: "71,334 字节" },
+      { type: "report", title: "最终 Markdown", file: "final_plan.md", desc: "最终方案源文档，包含完整章节、推荐阅读清单和参考文献。", size: "56,869 字节" },
+      { type: "report", title: "最终 JSON", file: "final_plan.json", desc: "结构化最终方案，包含 topic、research_question、executive_summary 与 sections。", size: "69,348 字节" },
+      { type: "report", title: "PDF 样例", file: "东校区创意项目智研引擎项目产品演示研究样例.pdf", desc: "用于产品演示的 PDF 版本。", size: "1,129,349 字节" },
+      { type: "review", title: "证据质量审查", file: "review_证据质量与论文真实性审查.txt", desc: "检查语义漂移、引用映射、过度声明和缺失文献。", size: "10,413 字节" },
+      { type: "review", title: "技术方案审查", file: "review_技术方案完整性与可行性评估.txt", desc: "评估需求覆盖、硬约束、双路线差异与图谱衔接。", size: "26,219 字节" },
+      { type: "review", title: "工程落地审查", file: "review_工程落地性与系统集成一致性审查.txt", desc: "审查模块接口、资源预算、数据流一致性和系统集成风险。", size: "26,536 字节" },
+      { type: "audit", title: "覆盖率审计", file: "coverage_audit.json", desc: "记录证据总量、引用证据、来源类型和引用相关性抽样。", size: "582 字节" },
+      { type: "audit", title: "推理链检查", file: "chain_check.json", desc: "记录 chain_confidence、grounding_score、错误数和告警。", size: "342 字节" },
+      { type: "audit", title: "验证报告", file: "verification_report.txt", desc: "逐条 claim 的事实性、工程性与 proposal 检查结果。", size: "35,551 字节" },
+      { type: "trace", title: "推理链 JSON", file: "reasoning_chain.json", desc: "记录 deep_analysis、draft 等节点的输入输出摘要、证据与时间戳。", size: "2,993 字节" },
+      { type: "trace", title: "事件流", file: "events.jsonl", desc: "本轮运行的事件日志。", size: "50,956 字节" }
+    ];
+
+    const tabs = document.getElementById("tabs");
+    const tabPanel = document.getElementById("tabPanel");
+    const fileFilters = document.getElementById("fileFilters");
+    const filesGrid = document.getElementById("filesGrid");
+    let activeSection = "architecture";
+    let activeFileType = "all";
+
+    function renderTabs() {
+      tabs.innerHTML = sections.map((item) => `
+        <button class="tab ${item.id === activeSection ? "active" : ""}" type="button" data-section="${item.id}">
+          <strong>${item.label}</strong>
+          <span>${item.meta}</span>
+        </button>
+      `).join("");
+
+      const current = sections.find((item) => item.id === activeSection);
+      tabPanel.innerHTML = `
+        <h4>${current.title}</h4>
+        <p>${current.text}</p>
+        <div class="points">
+          ${current.points.map((point, index) => `
+            <div class="point">
+              <div class="num">${index + 1}</div>
+              <div>
+                <strong>${point[0]}</strong>
+                <p>${point[1]}</p>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    function renderFiles() {
+      const filters = [
+        ["all", "全部"],
+        ["report", "最终产物"],
+        ["review", "审查报告"],
+        ["audit", "验证审计"],
+        ["trace", "过程日志"]
+      ];
+      fileFilters.innerHTML = filters.map(([id, label]) => `
+        <button class="filter ${id === activeFileType ? "active" : ""}" type="button" data-file-type="${id}">${label}</button>
+      `).join("");
+
+      const visible = activeFileType === "all" ? files : files.filter((item) => item.type === activeFileType);
+      filesGrid.innerHTML = visible.map((item) => `
+        <article class="file-card">
+          <div>
+            <span class="pill ${item.type === "review" ? "warn" : item.type === "audit" ? "ok" : ""}">${item.type}</span>
+            <h4>${item.title}</h4>
+            <p>${item.desc}</p>
+          </div>
+          <small class="mono">${item.file}<br>${item.size}</small>
+          <div class="file-actions">
+            <a class="button" href="${runBase + encodeURI(item.file)}">打开文件</a>
+          </div>
+        </article>
+      `).join("");
+    }
+
+    tabs.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-section]");
+      if (!button) return;
+      activeSection = button.dataset.section;
+      renderTabs();
+    });
+
+    fileFilters.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-file-type]");
+      if (!button) return;
+      activeFileType = button.dataset.fileType;
+      renderFiles();
+    });
+
+    renderTabs();
+    renderFiles();
+  </script>
+</body>
+</html>

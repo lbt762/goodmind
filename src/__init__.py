@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import sys
-from types import ModuleType
+from types import ModuleType as _ModuleType
 
 _COMPAT_MODULES = {
     "workspace_state": "workspace.state",
@@ -16,12 +16,12 @@ _COMPAT_MODULES = {
 }
 
 
-class _LazyCompatModule(ModuleType):
+class _LazyCompatModule(_ModuleType):
     def __init__(self, old_name: str, new_name: str) -> None:
         super().__init__(old_name)
         self.__dict__["_new_name"] = new_name
 
-    def _load(self) -> ModuleType:
+    def _load(self) -> _ModuleType:
         module = importlib.import_module(f".{self.__dict__['_new_name']}", __name__)
         sys.modules[self.__name__] = module
         return module
@@ -41,4 +41,4 @@ def __getattr__(name: str) -> object:
     raise AttributeError(name)
 
 
-del ModuleType, _old_name, _new_name, _full_name
+del _old_name, _new_name, _full_name

@@ -39,12 +39,36 @@ class RunLogger:
         self.attribution_audit_path = self.run_dir / "attribution_audit.jsonl"
         self.private_cot_manifest_path = self.private_cot_dir / "manifest.jsonl"
 
-    def log_event(self, stage: str, status: str, **payload: Any) -> None:
+    def log_event(
+        self,
+        event_stage: str | None = None,
+        event_status: str | None = None,
+        **payload: Any,
+    ) -> None:
+        """Append one event without allowing diagnostic payloads to crash logging.
+
+        Older callers use positional ``(stage, status)`` arguments while newer
+        helpers sometimes pass them by keyword.  Naming the formal parameters
+        ``event_stage``/``event_status`` lets both forms coexist and, more
+        importantly, prevents a payload containing a reserved ``stage`` or
+        ``status`` key from raising ``got multiple values`` and masking the
+        original pipeline error.  When a positional event already has a
+        payload with one of those keys, retain it under ``*_name`` for
+        diagnostics instead of dropping it.
+        """
+        if event_stage is None:
+            event_stage = str(payload.pop("stage", "unknown") or "unknown")
+        elif "stage" in payload:
+            payload.setdefault("stage_name", payload.pop("stage"))
+        if event_status is None:
+            event_status = str(payload.pop("status", "info") or "info")
+        elif "status" in payload:
+            payload.setdefault("status_name", payload.pop("status"))
         record = {
             "ts": utc_now(),
             "run_id": self.run_id,
-            "stage": stage,
-            "status": status,
+            "stage": str(event_stage),
+            "status": str(event_status),
             **json_safe(payload),
         }
         try:

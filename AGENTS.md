@@ -34,15 +34,15 @@ Configuration belongs in `.env`, `providers.json`, `prompts.yaml`, or `project.y
 
 ## Testing Guidelines
 
-There is no dedicated pytest configuration in this snapshot. Existing checks are script-based and live under `tests/`. Before submitting changes, run relevant checks plus the smoke test:
+Use Python 3.12 for the development checks. Install `requirements-web.txt` and `requirements-dev.txt` alongside the core dependencies. Before submitting changes, run the same offline checks as CI:
 
 ```powershell
-.\.venv\Scripts\python.exe tests\test_workspace_graph.py
-.\.venv\Scripts\python.exe tests\test_search.py
-.\.venv\Scripts\python.exe tests\test_fallback.py
+.\.venv\Scripts\python.exe -m ruff check .
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m examples.research_agent
 ```
 
-Name new lightweight tests `test_<behavior>.py` under `tests/`. Avoid live network calls except for explicit provider/search integration tests; `tests/test_search.py` requires configured search adapters.
+Name new lightweight tests `test_<behavior>.py` under `tests/`. Use mocks and temporary storage for offline checks. `tests/test_search.py` is excluded from the pytest suite and can be run explicitly when search adapters are configured.
 
 ## Commit & Pull Request Guidelines
 

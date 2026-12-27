@@ -12,6 +12,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -20,7 +21,8 @@ from typing import Any
 import yaml
 
 from src.security import sanitize_error
-from src.utils import build_messages, extract_text_from_response
+from src.utils import EmptyLLMResponseError, build_messages, extract_text_from_response
+from src.workspace.paths import project_config_path, run_log_dir
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -46,19 +48,7 @@ def read_user_input(prompt: str) -> str:
 
 def _resolve_config_path() -> Path:
     """Resolve project.yaml: env override → active workspace → root fallback."""
-    env = os.getenv("PROJECT_YAML")
-    if env:
-        return Path(env)
-    state_file = PROJECT_ROOT / "workspace.json"
-    if state_file.exists():
-        import json
-        state = json.loads(state_file.read_text(encoding="utf-8"))
-        active = state.get("active")
-        if active:
-            p = PROJECT_ROOT / "projects" / active / "project.yaml"
-            if p.exists():
-                return p
-    return PROJECT_ROOT / "project.yaml"
+    return project_config_path(PROJECT_ROOT)
 
 
 CONFIG_PATH = _resolve_config_path()
@@ -66,34 +56,33 @@ CONFIG_PATH = _resolve_config_path()
 
 def _resolve_run_log_dir() -> Path:
     """Resolve runs directory: env override -> active workspace -> root fallback."""
-    env = os.getenv("RUN_LOG_DIR")
-    if env:
-        return Path(env)
-    state_file = PROJECT_ROOT / "workspace.json"
-    if state_file.exists():
-        import json
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            active = state.get("active")
-            if active:
-                return PROJECT_ROOT / "projects" / active / "runs"
-        except (ValueError, OSError):
-            pass
-    return PROJECT_ROOT / "runs"
+    return run_log_dir(PROJECT_ROOT)
 
 
 def _find_successful_runs(limit: int = 3) -> list[Path]:
-    """Find the most recent run directories that contain final_plan.md."""
+    """Find recent completed runs with a published candidate artifact."""
     runs_dir = _resolve_run_log_dir()
     if not runs_dir.exists():
         return []
     results = []
     for run_dir in sorted(runs_dir.glob("run-*"), reverse=True):
-        if (run_dir / "final_plan.md").exists():
+        if (run_dir / "final_plan.md").exists() and _run_is_completed(run_dir):
             results.append(run_dir)
             if len(results) >= limit:
                 break
     return results
+
+
+def _run_is_completed(run_dir: Path) -> bool:
+    snapshots = sorted((run_dir / "snapshots").glob("*.json"), reverse=True)
+    if not snapshots:
+        # Backward compatibility for legacy runs created before status snapshots.
+        return True
+    try:
+        payload = json.loads(snapshots[0].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return str((payload.get("run") or {}).get("status") or "") == "completed"
 
 
 def _summarize_research_history() -> str | None:
@@ -167,6 +156,9 @@ MUTABLE_SECTIONS = {
     "directions",
     "roles",
     "search",
+    "source_policy",
+    "output_policy",
+    "scope_policy",
 }
 
 # prompts now live in prompts.yaml (not in project.yaml)
@@ -195,6 +187,9 @@ You MUST include these additional top-level keys:
 - model_policy: dict with stage_requirements for LLM stages only. Use
   capability weights such as reasoning, structured_output, speed,
   long_context, grounding. Do not include provider API keys or secrets.
+- source_policy: dict with require_local_primary. Set it to true whenever the
+  task reviews, audits, summarizes, or critiques a specific user-supplied
+  document; otherwise set it to false.
 
 ## How the pipeline works (you must understand this to generate good config)
 
@@ -228,7 +223,7 @@ understand what the pipeline should do for their specific use case.
    - Only after the user confirms your understanding, output the YAML block.
    - Wrap it in ```yaml ... ``` fences.
    - Include ALL of these top-level keys: topic, constraints, query_guidance,
-     default_direction, directions, roles, search.
+     default_direction, directions, roles, search, source_policy, scope_policy.
 
 ## Rules for YAML generation
 
@@ -246,6 +241,11 @@ understand what the pipeline should do for their specific use case.
   BAD: "search for recent information"
   GOOD: "[具体来源标题], [系统/工具名称], [作者姓名], [基准测试名],
          [技术缩写], [出版物/期刊名], [关键算法名]"
+
+- `scope_policy`: The hard research-domain boundary. Preserve the primary domain,
+  provide a short query context and required context terms, and state which
+  adjacent methods are background-only. Do not silently broaden this section
+  when evidence is sparse.
 
 - `directions`: A DICT (not a list!) keyed by direction slug. All values
   must be strings (use >- for long text). Example:
@@ -279,6 +279,10 @@ understand what the pipeline should do for their specific use case.
 - `search`: enrichment_queries (list of 4-6 domain-specific search queries)
   and fallback_sources (list of at least 4 real papers with real URLs).
   Fallback sources must be REAL papers with REAL arxiv/ACL/etc URLs.
+
+- `source_policy`: set `require_local_primary: true` for document review or
+  protocol audit tasks. This prevents the pipeline from inventing details when
+  only external comparison literature was ingested.
 
 ## Important
 
@@ -329,6 +333,8 @@ def _response_text(response: Any) -> str:
 
 
 def _is_transient_provider_error(exc: Exception) -> bool:
+    if isinstance(exc, EmptyLLMResponseError):
+        return True
     text = str(exc).lower()
     return any(
         marker in text
@@ -342,6 +348,7 @@ def _is_transient_provider_error(exc: Exception) -> bool:
             "timeout",
             "timed out",
             "temporarily unavailable",
+            "empty llm response",
         )
     )
 
@@ -368,8 +375,16 @@ def _invoke_configurator_prompt(system_prompt: str, prompt: str) -> str:
         max_retries = 3 if provider_index == 0 else 1
         for attempt in range(1, max_retries + 1):
             try:
+                print(
+                    f"\n  Calling configure provider {provider_name} "
+                    f"({attempt}/{max_retries})...",
+                    flush=True,
+                )
                 resp = llm.invoke(build_messages(system_prompt, prompt))
-                return _response_text(resp)
+                text = _response_text(resp)
+                if not text.strip():
+                    raise EmptyLLMResponseError(CONFIGURE_STAGE, provider_name)
+                return text
             except Exception as exc:
                 last_error = exc
                 if _is_transient_provider_error(exc) and attempt < max_retries:
@@ -425,6 +440,10 @@ def _load_current_config() -> dict[str, Any] | None:
 def _validate_config(cfg: dict[str, Any]) -> list[str]:
     """Validate domain config against code expectations. Returns error list."""
     errors: list[str] = []
+    topic = cfg.get("topic")
+    if not isinstance(topic, str) or not topic.strip():
+        errors.append("topic: required non-empty string")
+
     # Top-level types
     for key, expected in [
         ("topic", str), ("constraints", str), ("query_guidance", str),
@@ -432,7 +451,8 @@ def _validate_config(cfg: dict[str, Any]) -> list[str]:
         ("convergence_policy", dict), ("prompt_overrides", dict),
         ("model_policy", dict),
         ("default_direction", str), ("directions", dict),
-        ("roles", dict), ("search", dict),
+        ("roles", dict), ("search", dict), ("source_policy", dict),
+        ("output_policy", dict), ("scope_policy", dict),
     ]:
         val = cfg.get(key)
         if val is not None and not isinstance(val, expected):
@@ -527,8 +547,10 @@ def _save_config(config: dict[str, Any]) -> None:
 def _offer_seed() -> None:
     """After saving project.yaml, offer to seed the knowledge base."""
     print("\n--- Knowledge Base Seed ---")
-    print("Seeding imports background knowledge for your research topic,")
-    print("improving report quality on the first run.")
+    print("Seeding imports external background knowledge for your research topic,")
+    print("but it does not import the target document being reviewed.")
+    print("For a document review, also run:")
+    print("  python ingest.py --file path\\to\\target.md  # txt/md/pdf supported")
     print("  python ingest.py --seed           # auto-seed from project.yaml")
     print("  python ingest.py --seed --top-k 15  # more results per query\n")
     try:

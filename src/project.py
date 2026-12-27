@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import threading
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from src.workspace.paths import project_config_path
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _PROMPTS_PATH = _PROJECT_ROOT / "prompts.yaml"
@@ -77,25 +78,7 @@ _DEFAULT_ROLE_CONFIGS: dict[str, dict[str, Any]] = {
 
 def _resolve_config_path() -> Path:
     """Resolve project.yaml path: workspace project or root-level."""
-    # Check environment variable first (set by workspace.py configure)
-    import os
-    env_path = os.getenv("PROJECT_YAML")
-    if env_path:
-        return Path(env_path)
-    # Check workspace.json for active project
-    state_file = _PROJECT_ROOT / "workspace.json"
-    if state_file.exists():
-        try:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            active = state.get("active")
-            if active:
-                project_config = _PROJECT_ROOT / "projects" / active / "project.yaml"
-                if project_config.exists():
-                    return project_config
-        except (json.JSONDecodeError, OSError):
-            pass
-    # Fallback to root-level
-    return _PROJECT_ROOT / "project.yaml"
+    return project_config_path(_PROJECT_ROOT)
 
 
 def load_project_config() -> dict[str, Any]:
@@ -107,7 +90,13 @@ def load_project_config() -> dict[str, Any]:
                 config_path = _resolve_config_path()
                 try:
                     with open(config_path, encoding="utf-8") as f:
-                        _cache = yaml.safe_load(f) or {}
+                        loaded = yaml.safe_load(f) or {}
+                        # A syntactically valid YAML document can still have
+                        # a scalar/list root.  Treat that as an empty sparse
+                        # project so module import and the CLI retain their
+                        # deterministic fallbacks instead of failing later
+                        # on ``config.get(...)``.
+                        _cache = dict(loaded) if isinstance(loaded, dict) else {}
                 except FileNotFoundError:
                     raise FileNotFoundError(f"project.yaml not found at {config_path}")
                 except yaml.YAMLError as e:
@@ -118,15 +107,26 @@ def load_project_config() -> dict[str, Any]:
                             prompts_data = yaml.safe_load(f)
                     except yaml.YAMLError as e:
                         raise ValueError(f"Invalid YAML in {_PROMPTS_PATH}: {e}")
-                    if prompts_data and "prompts" in prompts_data:
-                        _cache["prompts"] = prompts_data["prompts"]
+                    if isinstance(prompts_data, dict) and "prompts" in prompts_data:
+                        prompt_values = prompts_data["prompts"]
+                        if isinstance(prompt_values, dict):
+                            _cache["prompts"] = prompt_values
     return _cache
 
 
 def get_role_config(role: str) -> dict[str, Any]:
     """Return role config, falling back to built-in defaults for sparse projects."""
-    roles = load_project_config().get("roles") or {}
+    try:
+        project = load_project_config()
+    except (OSError, ValueError, TypeError):
+        # Role defaults are also used at module import time by graph nodes. A
+        # missing/temporarily invalid project file should not prevent the CLI
+        # from starting and writing diagnostics.
+        project = {}
+    roles = project.get("roles") or {}
+    roles = roles if isinstance(roles, dict) else {}
     configured = roles.get(role) or {}
+    configured = configured if isinstance(configured, dict) else {}
     defaults = _DEFAULT_ROLE_CONFIGS.get(role) or {
         "system": (
             "You are a rigorous research agent. Follow the stage prompt, use "
@@ -141,4 +141,19 @@ def get_role_config(role: str) -> dict[str, Any]:
 
 def get_prompt(name: str) -> str:
     """Load a prompt template from prompts.yaml."""
-    return load_project_config()["prompts"][name]
+    try:
+        project = load_project_config()
+    except (OSError, ValueError, TypeError):
+        project = {}
+    prompts = project.get("prompts") or {}
+    if isinstance(prompts, dict):
+        value = prompts.get(name)
+        if isinstance(value, str) and value.strip():
+            return value
+    # Keep a sparse/new project runnable even when prompts.yaml has not been
+    # copied yet.  Stages still receive their structured state and can use
+    # their deterministic fallback if the generic request is not sufficient.
+    return (
+        f"Complete the {name} research stage using the supplied workspace data. "
+        "Return only the requested reader-facing result."
+    )

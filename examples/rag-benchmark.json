@@ -1,0 +1,23 @@
+{
+  "project": "public-example",
+  "documents": [
+    {"id":"u1","collection":"user","text":"The library trialled a Saturday pickup desk for four weekends. Pickups rose from 28 in week one to 43 in week four."},
+    {"id":"u2","collection":"user","text":"The library pickup pilot covered a single branch and counted transactions rather than unique visitors."},
+    {"id":"u3","collection":"user","text":"公交试点把 7 路公交末班车从晚上九点延至晚上十点半。"},
+    {"id":"u4","collection":"user","text":"7 路公交夜间延时试点持续两个月，周末按原时刻表发车。"},
+    {"id":"u5","collection":"user","text":"A community garden distributed rain barrels to sixty households."},
+    {"id":"u6","collection":"user","text":"The recreation centre moved yoga classes from Tuesday to Wednesday."},
+    {"id":"p1","collection":"pipeline","text":"Saturday pickup transactions were logged at the desk after each library reservation was collected."},
+    {"id":"p2","collection":"pipeline","text":"末班车延时方案仅覆盖工作日的 7 路公交，未调整首班车。"},
+    {"id":"p3","collection":"pipeline","text":"Library book return boxes remain open outside opening hours."},
+    {"id":"p4","collection":"pipeline","text":"公共自行车试点在公交站附近设立了三个租赁点。"},
+    {"id":"p5","collection":"pipeline","text":"The parks department recorded forty-three completed maintenance inspections."},
+    {"id":"p6","collection":"pipeline","text":"社区博物馆周末增加了一场儿童手工活动。"}
+  ],
+  "queries": [
+    {"id":"q1","set":"pilot","language":"en","query":"How did Saturday library pickup counts change during the pilot?","direct":["u1"],"support":["u2","p1"]},
+    {"id":"q2","set":"pilot","language":"en","query":"Did the library track how many unique visitors used the pickup desk?","direct":["u2"],"support":["p1"]},
+    {"id":"q3","set":"pilot","language":"zh","query":"7 路公交末班车延长到了几点？","direct":["u3"],"support":["u4","p2"]},
+    {"id":"q4","set":"pilot","language":"zh","query":"公交末班车延长服务适用于周末吗？","direct":["u4","p2"],"support":["u3"]}
+  ]
+}

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import threading
 from typing import Any
@@ -19,7 +20,12 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from src.config import DEFAULT_OPENAI_API_KEY, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
-from src.constants import RAG_MAX_CONCURRENT, RAG_SUMMARIZE_MIN_LENGTH
+from src.constants import (
+    RAG_LLM_HARD_TIMEOUT_SECONDS,
+    RAG_MAX_CONCURRENT,
+    RAG_SUMMARIZE_MIN_LENGTH,
+)
+from src.cot import astream_to_ai_message
 from src.utils import extract_text_from_response, normalize_openai_base_url
 
 __all__ = [
@@ -46,6 +52,39 @@ _CLEAN_HEADERS = {
 _llm: ChatOpenAI | None = None
 
 
+def _rag_timeout_seconds() -> float:
+    try:
+        value = max(
+            0.01,
+            float(os.getenv("RAG_LLM_TIMEOUT_SECONDS", RAG_LLM_HARD_TIMEOUT_SECONDS)),
+        )
+    except (TypeError, ValueError):
+        value = RAG_LLM_HARD_TIMEOUT_SECONDS
+    if not math.isfinite(value):
+        value = RAG_LLM_HARD_TIMEOUT_SECONDS
+    if os.getenv("MULTAGENT_ALLOW_LONG_TIMEOUTS", "").strip().lower() not in {
+        "1", "true", "yes", "on",
+    }:
+        try:
+            cap = max(
+                0.01,
+                float(os.getenv("MULTAGENT_MAX_RAG_TIMEOUT_SECONDS", "120")),
+            )
+        except (TypeError, ValueError):
+            cap = 120.0
+        if not math.isfinite(cap):
+            cap = 120.0
+        value = min(value, cap)
+    return value
+
+
+def _rag_max_concurrent() -> int:
+    try:
+        return max(1, int(os.getenv("RAG_MAX_CONCURRENT", RAG_MAX_CONCURRENT)))
+    except (TypeError, ValueError):
+        return RAG_MAX_CONCURRENT
+
+
 def _get_llm() -> ChatOpenAI:
     """Build LLM for RAG enhancement. Uses RAG_* env vars if set, else falls back to OPENAI_*."""
     global _llm
@@ -61,6 +100,8 @@ def _get_llm() -> ChatOpenAI:
                     model=model,
                     temperature=0,
                     max_tokens=2048,
+                    max_retries=1,
+                    timeout=_rag_timeout_seconds(),
                     default_headers=_CLEAN_HEADERS,
                 )
     return _llm
@@ -86,12 +127,17 @@ async def summarize_text(text: str) -> str:
     """Summarize a single text for RAG storage. Returns original if too short."""
     if len(text) < RAG_SUMMARIZE_MIN_LENGTH:
         return text
-    llm = _get_llm()
     try:
-        resp = await llm.ainvoke([
-            SystemMessage(content=_SUMMARIZE_SYSTEM),
-            HumanMessage(content=f"Summarize:\n\n{text[:6000]}"),
-        ])
+        llm = _get_llm()
+        resp = await astream_to_ai_message(
+            llm,
+            [
+                SystemMessage(content=_SUMMARIZE_SYSTEM),
+                HumanMessage(content=f"Summarize:\n\n{text[:6000]}"),
+            ],
+            hard_timeout_seconds=_rag_timeout_seconds(),
+            operation="RAG summarization",
+        )
         summary = extract_text_from_response(resp.content).strip()
         if len(summary) < 50:
             return text
@@ -103,7 +149,7 @@ async def summarize_text(text: str) -> str:
 
 async def summarize_batch(texts: list[str]) -> list[str]:
     """Summarize multiple texts concurrently with rate limiting and progress tracking."""
-    sem = asyncio.Semaphore(RAG_MAX_CONCURRENT)
+    sem = asyncio.Semaphore(_rag_max_concurrent())
     total = len(texts)
     done = 0
 
@@ -121,9 +167,10 @@ async def summarize_batch(texts: list[str]) -> list[str]:
 
 async def summarize_rag_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Summarize the 'text' field of RAG items in-place. Returns same list."""
-    texts = [item.get("text", "") for item in items]
+    summarizable = [item for item in items if not (item.get("metadata") or {}).get("preserve_structure")]
+    texts = [item.get("text", "") for item in summarizable]
     summaries = await summarize_batch(texts)
-    for item, original, summary in zip(items, texts, summaries):
+    for item, original, summary in zip(summarizable, texts, summaries):
         if summary != original:
             item["metadata"] = item.get("metadata") or {}
             item["metadata"]["original_len"] = len(original)
@@ -155,12 +202,17 @@ async def generate_hyde_document(query: str) -> str:
     whose embedding is closer to relevant stored documents than the
     short query embedding would be.
     """
-    llm = _get_llm()
     try:
-        resp = await llm.ainvoke([
-            SystemMessage(content=_HYDE_SYSTEM),
-            HumanMessage(content=f"Research question: {query}"),
-        ])
+        llm = _get_llm()
+        resp = await astream_to_ai_message(
+            llm,
+            [
+                SystemMessage(content=_HYDE_SYSTEM),
+                HumanMessage(content=f"Research question: {query}"),
+            ],
+            hard_timeout_seconds=_rag_timeout_seconds(),
+            operation="RAG HyDE generation",
+        )
         text = extract_text_from_response(resp.content).strip()
         if len(text) < 50:
             return query  # fallback to original query
@@ -188,12 +240,17 @@ _EXPAND_SYSTEM = (
 
 async def expand_query(query: str) -> list[str]:
     """Expand a single query into 3 diverse reformulations."""
-    llm = _get_llm()
     try:
-        resp = await llm.ainvoke([
-            SystemMessage(content=_EXPAND_SYSTEM),
-            HumanMessage(content=f"Query: {query}"),
-        ])
+        llm = _get_llm()
+        resp = await astream_to_ai_message(
+            llm,
+            [
+                SystemMessage(content=_EXPAND_SYSTEM),
+                HumanMessage(content=f"Query: {query}"),
+            ],
+            hard_timeout_seconds=_rag_timeout_seconds(),
+            operation="RAG query expansion",
+        )
         text = extract_text_from_response(resp.content).strip()
         lines = [
             ln.strip().lstrip("0123456789.-) ")
@@ -242,12 +299,17 @@ async def compress_rag_hits(
         fragments.append(f"[Fragment {i}] (score={score:.2f}, source={source})\n{text}")
     joined = "\n\n".join(fragments)
 
-    llm = _get_llm()
     try:
-        resp = await llm.ainvoke([
-            SystemMessage(content=_COMPRESS_SYSTEM),
-            HumanMessage(content=f"Query: {query}\n\nRetrieved fragments:\n\n{joined}"),
-        ])
+        llm = _get_llm()
+        resp = await astream_to_ai_message(
+            llm,
+            [
+                SystemMessage(content=_COMPRESS_SYSTEM),
+                HumanMessage(content=f"Query: {query}\n\nRetrieved fragments:\n\n{joined}"),
+            ],
+            hard_timeout_seconds=_rag_timeout_seconds(),
+            operation="RAG hit compression",
+        )
         result = extract_text_from_response(resp.content).strip()
         if len(result) < 30:
             return joined

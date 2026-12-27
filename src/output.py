@@ -82,12 +82,42 @@ def _postprocess_markdown(md: str) -> str:
     return md.strip() + "\n"
 
 
+def _replace_sources_section(md: str, sources: Any) -> str:
+    """Replace model-written references with deterministic plan sources."""
+    match = _SOURCES_HEADER_RE.search(str(md or ""))
+    body = str(md or "")[:match.start()] if match else str(md or "")
+    lines = ["## Sources", ""]
+    if isinstance(sources, list) and sources:
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            title = clean_text(str(source.get("title", ""))) or "Untitled"
+            url = clean_text(str(source.get("url", "")), limit=500) or "#"
+            snippet = clean_text(str(source.get("snippet", "")), limit=500)
+            eid_match = _EID_RE.search(snippet)
+            eid = f"[E{eid_match.group(1)}] " if eid_match else ""
+            detail = _EID_RE.sub("", snippet).strip()
+            line = f"- {eid}[{title}]({url})"
+            if detail:
+                line += f" — {detail}"
+            lines.append(line)
+    else:
+        lines.append("(No sources available)")
+    return body.rstrip() + "\n\n" + "\n".join(lines) + "\n"
+
+
 async def markdown_node(
     state: PipelineState, config: RunnableConfig,
 ) -> dict[str, Any]:
     plan = state.get("final_plan")
-    if not plan:
+    if not isinstance(plan, dict) or not plan:
         return {"final_markdown": ""}
+
+    output_policy = state.get("output_policy", {}) or {}
+    draft = str(state.get("draft") or "").strip()
+    if output_policy.get("preserve_draft_markdown") and draft:
+        md = _replace_sources_section(draft, plan.get("sources", []))
+        return {"final_markdown": _postprocess_markdown(md)}
 
     try:
         workspace = config["configurable"].get("workspace")
@@ -114,7 +144,7 @@ async def markdown_node(
             config=config,
             output_contract="final markdown document only",
         )
-        md = resp.content
+        md = _replace_sources_section(resp.content, plan.get("sources", []))
         md = _postprocess_markdown(md)
         return {"final_markdown": md}
     except Exception:
@@ -124,6 +154,8 @@ async def markdown_node(
 
 def plan_to_markdown_fallback(plan: dict[str, Any]) -> str:
     """Fallback formatter when Gemini is unavailable."""
+    if not isinstance(plan, dict):
+        plan = {}
     topic = str(plan.get("topic", "Research Plan")).strip() or "Research Plan"
     generated_at = str(plan.get("generated_at", "")).strip()
     research_q = str(plan.get("research_question", "")).strip()

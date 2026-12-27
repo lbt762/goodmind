@@ -26,6 +26,8 @@ convergence_policy:
   max_draft_rounds: 3
   allow_backtrack_to_search: true
   allow_backtrack_to_reports: true
+research_react:
+  enabled: true
 planning_policy:
   min_perspectives: 2
   max_perspectives: 8
@@ -35,6 +37,7 @@ prompt_overrides: {}
 model_policy:
   stage_requirements: {}
   score_adjustments: {}
+  write_report_max_concurrency: 2
 default_direction: ""
 directions: {}
 roles: {}

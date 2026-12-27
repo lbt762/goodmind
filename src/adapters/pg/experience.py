@@ -1,21 +1,52 @@
-"""PostgreSQL experience adapter — run-outcome learning per user."""
+"""PostgreSQL experience adapter for run-outcome learning per user."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
+from collections.abc import Coroutine
 from typing import Any
 
-from src.constants import MAX_RECENT_RUNS, EXPECTED_DAILY_PROVIDER_CALLS
+from src.adapters.experience_common import (
+    analyze_run as analyze_experience_run,
+    build_provider_failure_entry,
+    build_run_entry,
+    build_thin_report_entry,
+    min_evidence_for_quality,
+    provider_reliability,
+    recent_failures,
+)
+from src.constants import MAX_RECENT_RUNS
 
-MIN_RUNS_FOR_RULES = 3
-_RECENT_WINDOW_SECS = 86400
+_MAX_CACHE_ITEMS = 200
 
 
 class PgExperience:
+    """ExperiencePort implementation backed by PostgreSQL.
+
+    The public ExperiencePort is synchronous because policy/model-selection
+    code calls it from both sync and async paths. To avoid nested event-loop
+    failures, async construction preloads a small cache; runtime reads use the
+    cache, and writes are available as explicit async methods for CLI use.
+    """
+
     def __init__(self, pool, user_id: str) -> None:
         self._pool = pool
         self._user_id = user_id
+        self._cache: dict[str, list[dict[str, Any]]] = {
+            "run": [],
+            "provider_failure": [],
+            "thin_report": [],
+        }
+
+    async def load_cache(self) -> None:
+        """Preload recent experience rows for synchronous policy lookups."""
+        for kind, limit in (
+            ("run", MAX_RECENT_RUNS),
+            ("provider_failure", _MAX_CACHE_ITEMS),
+            ("thin_report", _MAX_CACHE_ITEMS),
+        ):
+            self._cache[kind] = await self._fetch(kind, limit=limit)
 
     async def _insert(self, kind: str, data: dict[str, Any]) -> None:
         async with self._pool.acquire() as conn:
@@ -33,15 +64,47 @@ class PgExperience:
             rows = await conn.fetch(
                 "SELECT data FROM experience WHERE user_id=$1 AND kind=$2 "
                 "ORDER BY recorded_at DESC LIMIT $3",
-                self._user_id, kind, limit,
+                self._user_id,
+                kind,
+                limit,
             )
-        return [json.loads(r["data"]) for r in rows]
+        return [json.loads(r["data"]) if isinstance(r["data"], str) else dict(r["data"]) for r in rows]
 
-    # Sync wrappers — experience methods are called synchronously from policy
-    def _run_sync(self, coro):
-        import asyncio
-        loop = asyncio.get_event_loop()
-        return loop.run_until_complete(coro)
+    def _remember(self, kind: str, data: dict[str, Any]) -> None:
+        history = self._cache.setdefault(kind, [])
+        history.insert(0, data)
+        del history[_MAX_CACHE_ITEMS:]
+
+    def _run_sync_or_schedule(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        loop.create_task(coro)
+        return None
+
+    def _cached(self, kind: str, limit: int = 200) -> list[dict[str, Any]]:
+        return list(self._cache.get(kind, []))[:limit]
+
+    async def arecord_run(
+        self,
+        run_id: str,
+        perspectives: list[dict],
+        reports: list[dict],
+        evidence_count: int,
+        success: bool,
+        error: str = "",
+    ) -> None:
+        entry = build_run_entry(
+            run_id,
+            perspectives,
+            reports,
+            evidence_count,
+            success,
+            error,
+        )
+        self._remember("run", entry)
+        await self._insert("run", entry)
 
     def record_run(
         self,
@@ -52,88 +115,84 @@ class PgExperience:
         success: bool,
         error: str = "",
     ) -> None:
-        entry = {
-            "run_id": run_id,
-            "timestamp": time.time(),
-            "success": success,
-            "error": error,
-            "evidence_count": evidence_count,
-            "perspective_count": len(perspectives),
-            "report_quality": [
-                {
-                    "perspective": r.get("perspective", ""),
-                    "provider": next(
-                        (p.get("provider", "gpt") for p in perspectives
-                         if p.get("name") == r.get("perspective")), "gpt",
-                    ),
-                    "word_count": r.get("word_count", 0),
-                    "eid_count": r.get("eid_count", 0),
-                    "is_thin": r.get("is_thin", False),
-                }
-                for r in reports
-            ],
-        }
-        self._run_sync(self._insert("run", entry))
+        entry = build_run_entry(
+            run_id,
+            perspectives,
+            reports,
+            evidence_count,
+            success,
+            error,
+        )
+        self._remember("run", entry)
+        self._run_sync_or_schedule(self._insert("run", entry))
+
+    async def arecord_provider_failure(
+        self,
+        provider: str,
+        node: str,
+        error_type: str,
+    ) -> None:
+        entry = build_provider_failure_entry(provider, node, error_type)
+        self._remember("provider_failure", entry)
+        await self._insert("provider_failure", entry)
 
     def record_provider_failure(
-        self, provider: str, node: str, error_type: str,
+        self,
+        provider: str,
+        node: str,
+        error_type: str,
     ) -> None:
-        self._run_sync(self._insert("provider_failure", {
-            "provider": provider,
-            "node": node,
-            "error_type": error_type,
-            "timestamp": time.time(),
-        }))
+        entry = build_provider_failure_entry(provider, node, error_type)
+        self._remember("provider_failure", entry)
+        self._run_sync_or_schedule(self._insert("provider_failure", entry))
+
+    async def arecord_thin_report(
+        self,
+        perspective: str,
+        provider: str,
+        evidence_count: int,
+    ) -> None:
+        entry = build_thin_report_entry(perspective, provider, evidence_count)
+        self._remember("thin_report", entry)
+        await self._insert("thin_report", entry)
 
     def record_thin_report(
-        self, perspective: str, provider: str, evidence_count: int,
+        self,
+        perspective: str,
+        provider: str,
+        evidence_count: int,
     ) -> None:
-        self._run_sync(self._insert("thin_report", {
-            "perspective": perspective,
-            "provider": provider,
-            "evidence_count": evidence_count,
-            "timestamp": time.time(),
-        }))
+        entry = build_thin_report_entry(perspective, provider, evidence_count)
+        self._remember("thin_report", entry)
+        self._run_sync_or_schedule(self._insert("thin_report", entry))
 
     def get_provider_reliability(self, provider: str) -> float:
-        failures = self._run_sync(self._fetch("provider_failure", limit=100))
-        cutoff = time.time() - _RECENT_WINDOW_SECS
-        recent = [
-            f for f in failures
-            if f.get("provider") == provider and f.get("timestamp", 0) > cutoff
-        ]
-        if not recent:
-            return 1.0
-        return max(0.1, 1.0 - len(recent) / EXPECTED_DAILY_PROVIDER_CALLS)
+        return provider_reliability(
+            self._cached("provider_failure", limit=100),
+            provider=provider,
+        )
 
     def get_min_evidence_for_quality(self) -> int:
-        patterns = self._run_sync(self._fetch("thin_report", limit=100))
-        if len(patterns) < MIN_RUNS_FOR_RULES:
-            return 0
-        counts = sorted(p.get("evidence_count", 0) for p in patterns)
-        idx = int(len(counts) * 0.75)
-        return counts[idx] if idx < len(counts) else 0
+        return min_evidence_for_quality(self._cached("thin_report", limit=100))
 
     def analyze_run(self, run_id: str) -> list[str]:
-        all_runs = self._run_sync(self._fetch("run", limit=MAX_RECENT_RUNS))
-        target = next((r for r in all_runs if r.get("run_id") == run_id), None)
-        if target is None:
-            return []
-        prior = [r for r in all_runs if r.get("run_id") != run_id and r.get("success")]
-        if len(prior) < 2:
-            return []
-
-        suggestions: list[str] = []
-        avg_evidence = sum(r["evidence_count"] for r in prior) / len(prior)
-        if target["evidence_count"] < avg_evidence * 0.7:
-            pct = int((1 - target["evidence_count"] / avg_evidence) * 100)
-            suggestions.append(
-                f"Evidence count ({target['evidence_count']}) is {pct}% below average "
-                f"({avg_evidence:.0f}). Consider adding more search adapters."
-            )
-        return suggestions
+        return analyze_experience_run(
+            self._cached("run", limit=MAX_RECENT_RUNS),
+            run_id=run_id,
+            recent_provider_failures=recent_failures(
+                self._cached("provider_failure", limit=200),
+            ),
+        )
 
     def get_unreliable_providers(self, threshold: float = 0.5) -> list[str]:
-        failures = self._run_sync(self._fetch("provider_failure", limit=200))
-        providers = {f.get("provider") for f in failures if f.get("provider")}
-        return [p for p in providers if self.get_provider_reliability(p) < threshold]
+        failures = self._cached("provider_failure", limit=200)
+        providers = {
+            failure.get("provider")
+            for failure in failures
+            if failure.get("provider")
+        }
+        return [
+            str(provider)
+            for provider in providers
+            if self.get_provider_reliability(str(provider)) < threshold
+        ]

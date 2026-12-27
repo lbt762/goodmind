@@ -66,7 +66,7 @@ def _is_explicitly_configured(provider_name: str) -> bool:
 
 def estimate_tokens(text: str) -> int:
     """Rough token count estimate for mixed CJK+English text."""
-    return max(1, len(text) // CHARS_PER_TOKEN)
+    return max(1, len(str(text or "")) // CHARS_PER_TOKEN)
 
 
 def check_budget(
@@ -93,7 +93,14 @@ def check_budget(
         }
 
     tokens = estimate_tokens(prompt_text)
-    limit = int(window * target_ratio)
+    try:
+        ratio_target = float(target_ratio)
+    except (TypeError, ValueError, OverflowError):
+        ratio_target = SMART_ZONE_RATIO
+    if not ratio_target == ratio_target or ratio_target in {float("inf"), float("-inf")}:
+        ratio_target = SMART_ZONE_RATIO
+    ratio_target = max(0.01, min(1.0, ratio_target))
+    limit = int(window * ratio_target)
     ratio = tokens / window if window else 0
     return {
         "ok": tokens <= limit,
@@ -191,12 +198,30 @@ def compact_reports_for_downstream(
     and evidence-cited sentences.
     """
     parts: list[str] = []
-    for r in reports:
+    raw_reports = reports if isinstance(reports, (list, tuple)) else []
+    for r in raw_reports:
+        if not isinstance(r, dict):
+            continue
         name = r.get("perspective", "Report")
-        text = r.get("text", "")
+        text = str(r.get("text", "") or "")
         compacted = compact_report(text, max_chars_per_report)
         parts.append(f"## {name} Report (compacted)\n{compacted}")
     return "\n\n".join(parts)
+
+
+def fit_reports_and_evidence(
+    reports: list[dict[str, Any]], reports_text: str, evidence_text: str, provider: str,
+) -> tuple[str, str]:
+    budget = check_budget(reports_text + "\n\n" + evidence_text, provider)
+    if budget["ok"]:
+        return reports_text, evidence_text
+    limit = budget["limit"]
+    if estimate_tokens(reports_text) >= limit:
+        chars = max(1, int(limit * CHARS_PER_TOKEN * 0.75))
+        reports_text = compact_reports_for_downstream(reports, max(1, chars // max(1, len(reports))))[:chars]
+    evidence_room = max(0, limit - estimate_tokens(reports_text) - 12)
+    shortened = trim_evidence_table(evidence_text, evidence_room)
+    return reports_text, shortened if estimate_tokens(shortened) <= evidence_room else ""
 
 
 class ContextPacketBuilder:
@@ -214,25 +239,48 @@ class ContextPacketBuilder:
         max_artifact_chars: int = 6000,
         max_evidence_items: int = 40,
     ) -> None:
-        self.workspace = workspace
+        self.workspace = workspace if isinstance(workspace, dict) else {}
         self.max_artifact_chars = max_artifact_chars
         self.max_evidence_items = max_evidence_items
 
     def build(self, purpose: str) -> dict[str, Any]:
         goal = self.workspace.get("goal", {})
+        goal = goal if isinstance(goal, dict) else {}
         plan = self.workspace.get("plan", {})
+        plan = plan if isinstance(plan, dict) else {}
         quality = self.workspace.get("quality", {})
+        quality = quality if isinstance(quality, dict) else {}
         evidence = self.workspace.get("evidence", {})
+        evidence = evidence if isinstance(evidence, dict) else {}
         purpose = str(purpose or "agent")
         highlights = build_evidence_highlights(self.workspace, purpose)
         _log_evidence_highlights(self.workspace, purpose, highlights)
+        try:
+            workspace_version = max(0, int(self.workspace.get("version", 0) or 0))
+        except (TypeError, ValueError, OverflowError):
+            workspace_version = 0
+        source_values = evidence.get("sources", [])
+        source_values = source_values if isinstance(source_values, (list, tuple)) else []
+        table_values = evidence.get("table", [])
+        table_values = table_values if isinstance(table_values, (list, tuple)) else []
+        control = self.workspace.get("control", {})
+        control = control if isinstance(control, dict) else {}
+        configuration = self.workspace.get("configuration", {})
+        configuration = configuration if isinstance(configuration, dict) else {}
+        active_config = configuration.get("active", {})
+        active_config = active_config if isinstance(active_config, dict) else {}
+        scope_policy = active_config.get("scope_policy", {})
+        scope_policy = scope_policy if isinstance(scope_policy, dict) else {}
+        decision_values = control.get("decision_history", [])
+        decision_values = decision_values if isinstance(decision_values, (list, tuple)) else []
         return {
             "purpose": purpose,
-            "workspace_version": int(self.workspace.get("version", 0) or 0),
+            "workspace_version": workspace_version,
             "goal": {
                 "topic": goal.get("topic", ""),
                 "constraints": goal.get("constraints", ""),
                 "direction_context": goal.get("direction_context", ""),
+                "scope_policy": dict(scope_policy),
             },
             "plan": {
                 "perspectives": plan.get("perspectives", []),
@@ -244,8 +292,8 @@ class ContextPacketBuilder:
             "interaction_brief": self._interaction_brief(purpose),
             "quality": quality,
             "evidence": {
-                "source_count": len(evidence.get("sources", []) or []),
-                "table": (evidence.get("table", []) or [])[: self.max_evidence_items],
+                "source_count": len([item for item in source_values if isinstance(item, dict)]),
+                "table": [item for item in table_values if isinstance(item, dict)][: self.max_evidence_items],
             },
             "artifacts": self._artifact_summaries(purpose),
             "sections": self._section_summaries(),
@@ -253,20 +301,24 @@ class ContextPacketBuilder:
             "evidence_links": self._evidence_link_summaries(),
             "evidence_highlights": highlights,
             "recent_decisions": (
-                self.workspace.get("control", {}).get("decision_history", [])[-5:]
+                [item for item in decision_values if isinstance(item, dict)][-5:]
             ),
         }
 
     def _artifact_summaries(self, purpose: str) -> list[dict[str, Any]]:
-        artifacts = self.workspace.get("artifacts", {}) or {}
+        artifacts_raw = self.workspace.get("artifacts", {})
+        artifacts = artifacts_raw if isinstance(artifacts_raw, dict) else {}
         packets: list[dict[str, Any]] = []
         total_chars = 0
         for item in artifacts.values():
+            if not isinstance(item, dict):
+                continue
             if item.get("status") not in (None, "active", "draft"):
                 continue
             if not self._artifact_allowed_for_purpose(item, purpose):
                 continue
-            summary = item.get("summary") or item.get("content", "")[:500]
+            content = str(item.get("content", "") or "")
+            summary = str(item.get("summary") or content[:500])
             total_chars += len(summary)
             if total_chars > self.max_artifact_chars:
                 packets.append({
@@ -283,7 +335,10 @@ class ContextPacketBuilder:
                 "summary": summary,
                 "evidence_ids": item.get("evidence_ids", []),
                 "content_index": compact_content_index(
-                    (item.get("metadata") or {}).get("content_index"),
+                    (
+                        item.get("metadata")
+                        if isinstance(item.get("metadata"), dict) else {}
+                    ).get("content_index"),
                     max_blocks=4,
                     max_claims=6,
                 ),
@@ -303,12 +358,15 @@ class ContextPacketBuilder:
         return True
 
     def _section_summaries(self) -> list[dict[str, Any]]:
-        sections = self.workspace.get("sections", {}) or {}
+        sections_raw = self.workspace.get("sections", {})
+        sections = sections_raw if isinstance(sections_raw, dict) else {}
         packets: list[dict[str, Any]] = []
         for item in sections.values():
+            if not isinstance(item, dict):
+                continue
             if item.get("status") in {"superseded", "failed"}:
                 continue
-            content = item.get("content", "")
+            content = str(item.get("content", "") or "")
             packets.append({
                 "id": item.get("id"),
                 "artifact_id": item.get("artifact_id"),
@@ -320,7 +378,10 @@ class ContextPacketBuilder:
                 "evidence_ids": item.get("evidence_ids", []),
                 "issue_ids": item.get("issue_ids", []),
                 "content_index": compact_content_index(
-                    (item.get("metadata") or {}).get("content_index"),
+                    (
+                        item.get("metadata")
+                        if isinstance(item.get("metadata"), dict) else {}
+                    ).get("content_index"),
                     max_blocks=6,
                     max_claims=8,
                 ),
@@ -330,9 +391,12 @@ class ContextPacketBuilder:
         return packets
 
     def _open_issue_summaries(self) -> list[dict[str, Any]]:
-        issues = self.workspace.get("issues", {}) or {}
+        issues_raw = self.workspace.get("issues", {})
+        issues = issues_raw if isinstance(issues_raw, dict) else {}
         packets: list[dict[str, Any]] = []
         for item in issues.values():
+            if not isinstance(item, dict):
+                continue
             if item.get("status", "open") not in {"open", "assigned"}:
                 continue
             packets.append({
@@ -348,12 +412,20 @@ class ContextPacketBuilder:
         return packets
 
     def _insight_ledger(self, purpose: str) -> list[dict[str, Any]]:
-        plan = self.workspace.get("plan", {}) or {}
+        plan_raw = self.workspace.get("plan", {})
+        plan = plan_raw if isinstance(plan_raw, dict) else {}
         packets: list[dict[str, Any]] = []
-        for item in plan.get("insight_ledger", []) or []:
+        raw_items = plan.get("insight_ledger", [])
+        raw_items = raw_items if isinstance(raw_items, (list, tuple)) else []
+        for item in raw_items:
             if not isinstance(item, dict):
                 continue
-            stages = set(item.get("relevant_stages", []) or [])
+            raw_stages = item.get("relevant_stages", [])
+            stages = (
+                {str(stage) for stage in raw_stages if stage is not None}
+                if isinstance(raw_stages, (list, tuple, set))
+                else set()
+            )
             if stages and purpose not in stages and purpose not in {"agent", "controller"}:
                 continue
             packets.append({
@@ -371,9 +443,12 @@ class ContextPacketBuilder:
     def _interaction_brief(self, purpose: str) -> list[dict[str, Any]]:
         if purpose not in {"draft", "review", "finalize", "agent", "controller"}:
             return []
-        plan = self.workspace.get("plan", {}) or {}
+        plan_raw = self.workspace.get("plan", {})
+        plan = plan_raw if isinstance(plan_raw, dict) else {}
         packets: list[dict[str, Any]] = []
-        for item in plan.get("interaction_brief", []) or []:
+        raw_items = plan.get("interaction_brief", [])
+        raw_items = raw_items if isinstance(raw_items, (list, tuple)) else []
+        for item in raw_items:
             if not isinstance(item, dict):
                 continue
             packets.append({
@@ -389,9 +464,12 @@ class ContextPacketBuilder:
         return packets
 
     def _evidence_link_summaries(self) -> list[dict[str, Any]]:
-        links = self.workspace.get("evidence_links", {}) or {}
+        links_raw = self.workspace.get("evidence_links", {})
+        links = links_raw if isinstance(links_raw, dict) else {}
         packets: list[dict[str, Any]] = []
         for item in links.values():
+            if not isinstance(item, dict):
+                continue
             packets.append({
                 "id": item.get("id"),
                 "evidence_id": item.get("evidence_id"),

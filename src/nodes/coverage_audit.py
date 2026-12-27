@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 from typing import Any
@@ -17,6 +18,7 @@ from src.constants import (
     KEYWORD_RELEVANCE_MEDIUM_THRESHOLD,
 )
 from src.logger import RunLogger
+from src.utils import evidence_is_admissible
 
 _CITE_CONTEXT_PATTERN = re.compile(
     r"([^\n.]*?\[E(\d{3})\][^\n.]*\.?)",
@@ -27,12 +29,25 @@ _SECTION_EVIDENCE_LINE_RE = re.compile(
 _FINAL_PLAN_SECTION_MIN_CHARS = max(MIN_SECTION_CONTENT_CHARS, 500)
 
 
+class _NullLogger:
+    """No-op logger used when the audit node is called outside the CLI graph."""
+
+    def log_event(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    def save_json(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
 def _extract_cited_eids(text: str) -> set[str]:
     """Extract all cited EIDs from text. Returns a set for O(1) membership checks."""
     return {f"E{m}" for m in re.findall(r"\[E(\d{3})\]", text)}
 
 
-def _audit_final_plan_sections(final_plan: Any) -> dict[str, Any]:
+def _audit_final_plan_sections(
+    final_plan: Any,
+    evidence_table: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Measure whether final-plan sections are individually evidence-grounded."""
     if not isinstance(final_plan, dict):
         return {}
@@ -119,6 +134,23 @@ def _audit_final_plan_sections(final_plan: Any) -> dict[str, Any]:
     native_citation_coverage = (
         native_cited_count / section_count if section_count else 0.0
     )
+    invalid_citation_ids: list[str] = []
+    if evidence_table is not None:
+        evidence_by_id = {
+            str(item.get("eid")): item
+            for item in evidence_table
+            if isinstance(item, dict) and item.get("eid")
+        }
+        all_plan_citations = _extract_cited_eids(
+            json.dumps(final_plan, ensure_ascii=False)
+        )
+        invalid_citation_ids = sorted(
+            eid for eid in all_plan_citations
+            if (
+                eid not in evidence_by_id
+                or not evidence_is_admissible(evidence_by_id[eid])
+            )
+        )
 
     return {
         "section_count": section_count,
@@ -133,9 +165,30 @@ def _audit_final_plan_sections(final_plan: Any) -> dict[str, Any]:
         "short_sections": short_sections,
         "native_citation_warning_count": len(warning_sections),
         "native_citation_warnings": warning_sections,
+        "invalid_citation_count": len(invalid_citation_ids),
+        "invalid_citation_ids": invalid_citation_ids,
         "min_section_chars": _FINAL_PLAN_SECTION_MIN_CHARS,
         "sections": section_metrics,
     }
+
+
+def _final_plan_citation_text(final_plan: Any) -> str:
+    if not isinstance(final_plan, dict):
+        return ""
+    parts = [
+        str(final_plan.get("executive_summary") or ""),
+        str(final_plan.get("research_question") or ""),
+    ]
+    for key in ("sections", "challenges", "recommendations"):
+        values = final_plan.get(key, [])
+        if not isinstance(values, list):
+            continue
+        for value in values:
+            if isinstance(value, dict):
+                parts.extend(str(item or "") for item in value.values())
+            else:
+                parts.append(str(value or ""))
+    return "\n".join(parts)
 
 
 def _stringify_key_findings(raw_findings: Any) -> str:
@@ -199,6 +252,10 @@ def _get_nli_pipeline():
     if _NLI_LOADED:
         return _NLI_PIPELINE
     _NLI_LOADED = True
+    enabled = os.getenv("CITATION_NLI_ENABLED", "").strip().lower()
+    if enabled not in {"1", "true", "yes", "on"}:
+        _NLI_PIPELINE = None
+        return None
     try:
         from transformers import pipeline as tf_pipeline
         _NLI_PIPELINE = tf_pipeline(
@@ -305,7 +362,11 @@ async def coverage_audit_node(
     state: dict[str, Any], config: RunnableConfig,
 ) -> dict[str, Any]:
     """Compute evidence utilization and sample citation relevance."""
-    logger: RunLogger = config["configurable"]["logger"]
+    state = state if isinstance(state, dict) else {}
+    configurable = config.get("configurable", {}) if isinstance(config, dict) else {}
+    logger: RunLogger | Any = (
+        configurable.get("logger") if isinstance(configurable, dict) else None
+    ) or _NullLogger()
     evidence_table = state.get("evidence_table", [])
     all_eids = {item["eid"] for item in evidence_table if item.get("eid")}
 
@@ -315,7 +376,10 @@ async def coverage_audit_node(
     ]
 
     final_plan = state.get("final_plan")
-    final_plan_section_quality = _audit_final_plan_sections(final_plan)
+    final_plan_section_quality = _audit_final_plan_sections(
+        final_plan,
+        evidence_table,
+    )
     if final_plan:
         plan_text = json.dumps(final_plan, ensure_ascii=False)
         text_fields_extra = {"final_plan_json": plan_text}
@@ -353,7 +417,7 @@ async def coverage_audit_node(
 
     # Citation relevance sampling on natural-language text (draft)
     relevance_samples: list[dict[str, Any]] = []
-    sample_text = state.get("draft", "") or ""
+    sample_text = _final_plan_citation_text(final_plan) or state.get("draft", "") or ""
     if sample_text:
         samples = _sample_citation_contexts(
             sample_text, evidence_table, CITATION_RELEVANCE_SAMPLE_SIZE,

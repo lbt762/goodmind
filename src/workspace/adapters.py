@@ -29,12 +29,26 @@ def extract_workspace_patches(update: dict[str, Any] | None) -> list[WorkspacePa
     return [patch for patch in raw_patches if isinstance(patch, dict)]
 
 
+def extract_agent_patches(update: dict[str, Any] | None) -> list[WorkspacePatch]:
+    """Remove and return patches from new and legacy agent result fields."""
+    if not isinstance(update, dict):
+        return []
+    patches: list[WorkspacePatch] = []
+    for key in ("patches", "_workspace_patches"):
+        raw_patches = update.pop(key, []) or []
+        if isinstance(raw_patches, dict):
+            raw_patches = [raw_patches]
+        if isinstance(raw_patches, list):
+            patches.extend(patch for patch in raw_patches if isinstance(patch, dict))
+    return patches
+
+
 def strip_workspace_patch_field(update: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(update, dict):
         return {}
     return {
         key: value for key, value in update.items()
-        if key != "_workspace_patches"
+        if key not in {"patches", "_workspace_patches"}
     }
 
 

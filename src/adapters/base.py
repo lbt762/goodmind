@@ -6,13 +6,20 @@ query_enhanced() is provided here and works for any backend via query().
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
+import threading
 from typing import Any
+
+from src.chunk_neighbors import select_neighbors, structured_neighbor_ids
+from src.rag_embeddings import ColBERTReranker
 
 logger = logging.getLogger(__name__)
 
 # Reranker is backend-agnostic, shared across all adapter instances.
 _reranker = None
+_reranker_lock = threading.Lock()
 
 
 def normalize_upsert_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -23,7 +30,11 @@ def normalize_upsert_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     each ID so upstream batches can safely contain repeated evidence rows.
     """
     by_id: dict[str, dict[str, Any]] = {}
+    if not isinstance(items, (list, tuple)):
+        return []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         item_id = str(item.get("id", ""))
         text = str(item.get("text", ""))
         if not item_id or not text.strip():
@@ -38,14 +49,33 @@ def normalize_upsert_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _get_reranker():
     global _reranker
     if _reranker is None:
-        try:
-            from sentence_transformers import CrossEncoder
-            _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-            logger.info("Loaded reranker: cross-encoder/ms-marco-MiniLM-L-6-v2")
-        except Exception as e:
-            logger.warning("Reranker unavailable: %s", e)
-            _reranker = False
+        with _reranker_lock:
+            if _reranker is None:
+                try:
+                    _reranker = ColBERTReranker()
+                    logger.info("Loaded BGE-M3 ColBERT reranker")
+                except Exception as e:
+                    logger.warning("ColBERT reranker unavailable; using dense scores: %s", e)
+                    _reranker = False
     return _reranker if _reranker is not False else None
+
+
+def rerank_hits(query: str, hits: list[dict[str, Any]]) -> None:
+    """Replace candidate scores together, or retain dense scores on failure."""
+    if len(hits) < 2:
+        return
+    reranker = _get_reranker()
+    if reranker is None:
+        return
+    try:
+        passages = [str(hit.get("text") or "") for hit in hits]
+        scores = [round(float(score), 6) for score in reranker.score(query, passages)]
+        if len(scores) != len(hits) or not all(math.isfinite(score) for score in scores):
+            raise ValueError("Invalid ColBERT scores")
+        for hit, score in zip(hits, scores, strict=True):
+            hit["score"] = score
+    except Exception as exc:
+        logger.debug("ColBERT reranking failed; retaining dense scores: %s", exc)
 
 
 class BaseMemory:
@@ -69,6 +99,18 @@ class BaseMemory:
     def get_by_ids(self, ids: list[str]) -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    async def query_candidates(self, queries: list[str], limit_per_query: int) -> list[dict[str, Any]]:
+        candidates = []
+        for query in queries:
+            hits = await self.query(query, limit_per_query)
+            if isinstance(hits, (list, tuple)):
+                candidates.extend(hits)
+        return candidates
+
+    async def get_adjacent_chunks(self, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ids = structured_neighbor_ids(hits)
+        return select_neighbors(hits, await asyncio.to_thread(self.get_by_ids, ids)) if ids else []
+
     # ----------------------------------------------------------------
     # Enhanced retrieval — same for all backends
     # ----------------------------------------------------------------
@@ -91,15 +133,23 @@ class BaseMemory:
         except ImportError:
             return await self.query(query, top_k)
 
-        import asyncio
-
+        try:
+            top_k = max(1, int(top_k))
+        except (TypeError, ValueError):
+            top_k = 5
         seen_ids: set[str] = set()
         all_hits: list[dict[str, Any]] = []
         fetch_k = top_k * 2
 
         def _collect(hits: list[dict[str, Any]]) -> None:
+            if not isinstance(hits, (list, tuple)):
+                return
             for h in hits:
+                if not isinstance(h, dict):
+                    continue
                 hid = h.get("id", "")
+                if not hid:
+                    hid = f"hit-{len(all_hits)}"
                 if hid not in seen_ids:
                     seen_ids.add(hid)
                     all_hits.append(h)
@@ -116,9 +166,8 @@ class BaseMemory:
             logger.debug(f"HyDE/expansion failed: {type(e).__name__}: {e}")
 
         # Step 2: Retrieve using HyDE doc + all expanded queries
-        _collect(await self.query(hyde_doc, fetch_k))
-        for q in queries:
-            _collect(await self.query(q, fetch_k))
+        variants = list(dict.fromkeys([query, hyde_doc, *queries]))
+        _collect(await self.query_candidates(variants, fetch_k))
 
         if not all_hits:
             return []
@@ -127,14 +176,15 @@ class BaseMemory:
         await self._expand_context_window(all_hits, seen_ids)
 
         # Step 4: Rerank against original query
-        reranker = _get_reranker()
-        if reranker and len(all_hits) > 1:
-            pairs = [(query, h["text"][:512]) for h in all_hits]
-            scores = reranker.predict(pairs)
-            for h, s in zip(all_hits, scores):
-                h["score"] = round(float(s), 6)
+        await asyncio.to_thread(rerank_hits, query, all_hits)
 
-        all_hits.sort(key=lambda x: x["score"], reverse=True)
+        def _safe_score(item: dict[str, Any]) -> float:
+            try:
+                value = float(item.get("score", 0) or 0)
+                return value if value == value else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+        all_hits.sort(key=_safe_score, reverse=True)
         top_hits = all_hits[:top_k]
 
         # Step 5: Compress into focused knowledge brief
@@ -144,7 +194,7 @@ class BaseMemory:
                 "id": "compressed_knowledge",
                 "text": compressed,
                 "metadata": {"kind": "compressed", "source_count": len(top_hits)},
-                "score": top_hits[0]["score"] if top_hits else 0,
+                "score": _safe_score(top_hits[0]) if top_hits else 0,
             }]
         except Exception:
             return top_hits
@@ -154,24 +204,13 @@ class BaseMemory:
         hits: list[dict[str, Any]],
         seen_ids: set[str],
     ) -> None:
-        """Fetch adjacent chunks for hits that have chunk_index metadata."""
-        neighbor_ids: list[str] = []
-        for h in list(hits):
-            meta = h.get("metadata", {})
-            chunk_idx = meta.get("chunk_index")
-            source_id = meta.get("source_id", "")
-            if chunk_idx is None or not source_id:
-                continue
-            for offset in (-1, 1):
-                nid = f"{source_id}_chunk_{chunk_idx + offset}"
-                if nid not in seen_ids:
-                    neighbor_ids.append(nid)
-                    seen_ids.add(nid)
-
-        if not neighbor_ids:
+        """Append known neighbors once so they can participate in reranking."""
+        try:
+            neighbors = await self.get_adjacent_chunks(hits)
+        except Exception as exc:
+            logger.debug("Adjacent RAG chunks unavailable; retaining original hits: %s", exc)
             return
-
-        fetched = self.get_by_ids(neighbor_ids)
-        for item in fetched:
-            item["score"] = 0.0  # neighbors get zero; reranker will re-score
-            hits.append(item)
+        for item in neighbors:
+            if item["id"] not in seen_ids:
+                hits.append({**item, "score": 0.0})
+                seen_ids.add(item["id"])

@@ -1,6 +1,8 @@
 # Python
 __pycache__/
 pytest-cache-files-*/
+.pytest_cache/
+.ruff_cache/
 *.py[cod]
 *.egg-info/
 dist/
@@ -8,6 +10,7 @@ build/
 
 # Virtual environment
 .venv/
+node_modules/
 
 # Environment & secrets
 .env
@@ -19,6 +22,10 @@ final_plan.md
 resume.log
 research/
 .tmp-test-*/
+/.tmp-main-*/
+/.tmp-missing-config/
+/.tmp-target-private-timeout/
+/.tmp-audit-rg.txt
 
 # RAG data
 data/
@@ -51,3 +58,9 @@ skills-lock.json
 
 # LangGraph
 .langgraph_api/
+
+# Private papers, protocols & editor backups
+*.pdf
+*.drawio.bkp
+.$*.bkp
+ROUTEAUDIT_FINAL_PROTOCOL*.md

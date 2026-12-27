@@ -9,7 +9,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 
 from src.agents.providers import get_registry
-from src.cot import ainvoke_with_private_cot
+from src.cot import ainvoke_with_private_cot, astream_to_ai_message
 from src.nodes.coverage_audit import _sample_citation_contexts
 from src.project import get_prompt, get_role_config
 from src.utils import ainvoke_with_stage_fallbacks, build_messages, format_evidence_table
@@ -35,7 +35,7 @@ async def _judge_one(llm: Any, sample: dict[str, str]) -> dict[str, Any]:
         f"Evidence snippet: {sample['evidence_snippet'][:300]}"
     )
     try:
-        resp = await llm.ainvoke([
+        resp = await astream_to_ai_message(llm, [
             SystemMessage(content=_RELEVANCE_SYSTEM),
             HumanMessage(content=user_msg),
         ])
@@ -56,7 +56,9 @@ async def _check_citation_relevance(
         return ""
 
     registry = get_registry()
-    llm = registry.get("gpt_nano") or registry.get("gpt_fast")
+    available = set(registry.available_names)
+    preferred = "gpt_nano" if "gpt_nano" in available else "gpt_fast"
+    llm = registry.get(preferred)
 
     results = await asyncio.gather(*[_judge_one(llm, s) for s in samples])
     bad = [r for r in results if r["verdict"] in ("MISMATCHED", "WEAK")]
@@ -126,6 +128,7 @@ async def self_refine_node(
             registry=registry,
             stage="self_refine",
             provider=provider,
+            config=config,
         )
 
     resp = await _invoke_with_retry()

@@ -8,14 +8,35 @@
 
 | 维度 | 说明 | 高分模型 |
 |------|------|----------|
-| `reasoning` | 深度推理、逻辑分析、交叉引用 | claude_thinking(98), claude(95), gpt(90) |
-| `structured_output` | 可靠的 JSON/schema 输出 | gpt(95), gemini(92), gpt_fast(90) |
-| `speed` | 低延迟、适合并行任务 | gpt_nano(100), gpt_fast(95), gemini_fast(92) |
-| `long_context` | 长上下文处理能力 | gemini(100), claude(95), claude_thinking(95) |
-| `creativity` | 创造性综合、新颖视角 | claude(95), claude_thinking(92), gpt(88) |
-| `cost_efficiency` | 成本效益比 | gpt_nano(100), gpt_fast(90), gemini_fast(88) |
-| `realtime` | 实时信息、最新动态 | grok(100), gemini_search(95), gemini(70) |
-| `grounding` | 事实验证、引用准确性 | gemini_search(100), grok(85), gemini(75) |
+| `reasoning` | 深度推理、逻辑分析、交叉引用 | gpt(99), gemini_thinking(99), gemini(98), claude(97) |
+| `structured_output` | 可靠的 JSON/schema 输出 | gpt(99), claude(99), gemini(98) |
+| `speed` | 低延迟、适合并行任务 | gemini_fast(98), gpt(82), gpt_fast(78) |
+| `long_context` | 长上下文处理能力 | gemini(100), claude(97), claude_hk/cc(95) |
+| `creativity` | 创造性综合、新颖视角 | claude(99), claude_hk/cc(97), gpt(88) |
+| `cost_efficiency` | 成本效益比 | gpt_fast(90), gemini_fast(88), gpt(60) |
+| `realtime` | 实时信息、最新动态 | gemini_search(100), grok(100), gemini(72) |
+| `grounding` | 事实验证、引用准确性 | gemini_search(100), grok(85), gemini_thinking(82) |
+
+## 实测校准
+
+可用以下命令对当前 `.env` 中已启用的模型执行统一冒烟基准：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_models.py `
+  --models gpt gpt_fast claude gemini gemini_fast gemini_thinking gemini_search `
+  --output data\model_benchmark.json
+```
+
+基准自动检查确定性推理、严格 JSON、长上下文取值、响应延迟和搜索来源。能力分表示模型
+层级与支持的能力，不能直接等同于一次小样本正确率；实测正确率作为运行观测单独保存，并由
+历史可靠性机制处理持续性故障。延迟和协议遵循能力可用于校准 `speed` 与
+`structured_output`。创造力、价格效率、实时性和最大上下文容量在没有对应可靠测量时保留
+配置分数。模型不可用时应从候选集合停用，而不是让其他实际模型继承其旧分数。
+
+2026-08-28 对 `claude-opus-5` 的实测结果为：推理 91、结构化输出 100、长上下文
+取值 100，5 次调用中位延迟 2.661 秒。能力排行保留模型层级判断，因此没有直接把单次
+推理正确率当作最终能力分。网关未提供 `claude-opus-5-thinking`，对应别名已显式停用；
+需要深度分析或技术评审的旧角色直接使用可用的 `claude` 基础模型。
 
 ## 阶段配置
 
@@ -90,30 +111,38 @@ def select_model(requirements: dict[str, float]) -> str:
     return max(scores, key=scores.get)
 ```
 
-**示例计算（deep_analysis）：**
+**示例计算（write_report）：**
 
 ```
-requirements = {"reasoning": 0.6, "long_context": 0.3, "creativity": 0.1}
-
-claude_thinking:
-  reasoning: 98 * 0.6 = 58.8
-  long_context: 95 * 0.3 = 28.5
-  creativity: 92 * 0.1 = 9.2
-  total = 96.5 * reliability
+requirements = {
+  "reasoning": 0.35,
+  "long_context": 0.3,
+  "structured_output": 0.25,
+  "speed": 0.1
+}
 
 claude:
-  reasoning: 95 * 0.6 = 57.0
-  long_context: 95 * 0.3 = 28.5
-  creativity: 95 * 0.1 = 9.5
-  total = 95.0 * reliability
+  reasoning: 97 * 0.35 = 33.95
+  long_context: 97 * 0.3 = 29.1
+  structured_output: 99 * 0.25 = 24.75
+  speed: 84 * 0.1 = 8.4
+  total = 96.2 * reliability
+
+gemini:
+  reasoning: 98 * 0.35 = 34.3
+  long_context: 100 * 0.3 = 30.0
+  structured_output: 98 * 0.25 = 24.5
+  speed: 72 * 0.1 = 7.2
+  total = 96.0 * reliability
 
 gpt:
-  reasoning: 90 * 0.6 = 54.0
+  reasoning: 99 * 0.35 = 34.65
   long_context: 80 * 0.3 = 24.0
-  creativity: 88 * 0.1 = 8.8
-  total = 86.8 * reliability
+  structured_output: 99 * 0.25 = 24.75
+  speed: 82 * 0.1 = 8.2
+  total = 91.6 * reliability
 
-→ claude_thinking 胜出
+→ 无可靠性调整时 claude 胜出
 ```
 
 ## 配置文件
@@ -124,8 +153,9 @@ gpt:
 {
   "capability_rankings": {
     "reasoning": [
-      {"model": "claude_thinking", "score": 98},
-      {"model": "claude", "score": 95}
+      {"model": "gpt", "score": 99},
+      {"model": "gemini", "score": 98},
+      {"model": "claude", "score": 97}
     ]
   },
   "stage_requirements": {

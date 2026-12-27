@@ -8,15 +8,44 @@ before they reach an LLM.
 
 from __future__ import annotations
 
+import math
 from operator import add
 from typing import Annotated, Any, Literal, TypedDict
 
 
 _MIN_PROJECT_MAX_ITERATIONS = 9
+PATCH_HISTORY_LIMIT = 64
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _safe_int(value: Any, default: int, *, minimum: int | None = None) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    return parsed
+
+
+def _safe_float(value: Any, default: float, *, minimum: float | None = None) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = default
+    if not math.isfinite(parsed):
+        parsed = default
+    if minimum is not None:
+        parsed = max(minimum, parsed)
+    return parsed
 
 
 ControllerAction = Literal[
     "plan_research",
+    "research",
     "revise_configuration",
     "generate_queries",
     "search",
@@ -44,6 +73,7 @@ PatchOpName = Literal[
     "upsert_evidence_item",
     "append_evidence_diagnostic",
     "update_plan",
+    "update_research_task",
     "update_control",
     "append_message",
     "create_artifact",
@@ -127,6 +157,7 @@ class Issue(TypedDict, total=False):
     rationale: str
     created_by: str
     resolved_by: str
+    resolution_rationale: str
     metadata: dict[str, Any]
 
 
@@ -190,6 +221,7 @@ class PatchResult(TypedDict, total=False):
 
 class WorkItem(TypedDict, total=False):
     id: str
+    assignee: str
     type: str
     target_type: str
     target: str
@@ -200,6 +232,32 @@ class WorkItem(TypedDict, total=False):
     priority: int
     rationale: str
     depends_on: list[str]
+
+
+def merge_work_items(existing: list[WorkItem], incoming: list[WorkItem]) -> list[WorkItem]:
+    """Merge task records in first-seen order without requeuing progressed work."""
+    closed_statuses = {"completed", "done", "resolved", "closed", "cancelled", "failed", "waived"}
+    items: dict[str, WorkItem] = {}
+    for group in (existing, incoming):
+        if not isinstance(group, (list, tuple)):
+            continue
+        for item in group:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]:
+                continue
+            prior = items.get(item["id"], {})
+            merged: WorkItem = {**prior, **item}
+            status = prior.get("status")
+            if isinstance(status, str) and status and (status in closed_statuses or item.get("status") == "queued"):
+                merged["status"] = status
+            items[item["id"]] = merged
+    return list(items.values())
+
+
+def merge_patch_history(existing: list[PatchResult], incoming: list[PatchResult]) -> list[PatchResult]:
+    """Keep the recent patch results carried by the active workspace snapshot."""
+    previous = existing[-PATCH_HISTORY_LIMIT:] if isinstance(existing, (list, tuple)) else []
+    new = incoming[-PATCH_HISTORY_LIMIT:] if isinstance(incoming, (list, tuple)) else []
+    return [item for item in (*previous, *new) if isinstance(item, dict)][-PATCH_HISTORY_LIMIT:]
 
 
 class ControllerDecision(TypedDict, total=False):
@@ -255,8 +313,8 @@ class WorkspaceState(TypedDict):
     control: dict[str, Any]
     configuration: dict[str, Any]
     messages: Annotated[list[dict[str, Any]], add]
-    work_items: Annotated[list[WorkItem], add]
-    patch_history: Annotated[list[PatchResult], add]
+    work_items: Annotated[list[WorkItem], merge_work_items]
+    patch_history: list[PatchResult]
 
 
 def create_initial_workspace(
@@ -270,47 +328,115 @@ def create_initial_workspace(
     project_config: dict[str, Any] | None = None,
 ) -> WorkspaceState:
     """Build the initial shared workspace for a research run."""
-    project_config = project_config or {}
+    project_config = _as_dict(project_config)
+    topic = str(topic or "General research topic").strip()
+    constraints = str(constraints or "No additional constraints.").strip()
+    direction_context = str(direction_context or "")
+    success_cfg = _as_dict(project_config.get("success_criteria"))
+    convergence_cfg = _as_dict(project_config.get("convergence_policy"))
+    planning_cfg = _as_dict(project_config.get("planning_policy"))
+    prompt_overrides = _as_dict(project_config.get("prompt_overrides"))
+    model_policy = _as_dict(project_config.get("model_policy"))
+    search_cfg = _as_dict(project_config.get("search"))
+    source_policy = _as_dict(project_config.get("source_policy"))
+    output_policy = _as_dict(project_config.get("output_policy"))
+    scope_policy = _as_dict(project_config.get("scope_policy"))
     success_criteria = {
         "min_sources": 3,
-        "coverage_threshold": coverage_threshold,
-        **(project_config.get("success_criteria") or {}),
+        "coverage_threshold": _safe_float(coverage_threshold, 70.0, minimum=0.0),
+        **success_cfg,
     }
+    success_criteria["min_sources"] = _safe_int(
+        success_criteria.get("min_sources", 3), 3, minimum=0,
+    )
+    success_criteria["coverage_threshold"] = _safe_float(
+        success_criteria.get("coverage_threshold", 70.0), 70.0, minimum=0.0,
+    )
     convergence_policy = {
-        "max_iterations": max_iterations,
+        "max_iterations": _safe_int(max_iterations, 12, minimum=1),
         "max_search_rounds": 3,
         "max_draft_rounds": 3,
         "allow_backtrack_to_search": True,
         "allow_backtrack_to_reports": True,
-        **(project_config.get("convergence_policy") or {}),
+        **convergence_cfg,
     }
     planning_policy = {
         "min_perspectives": 3,
         "max_perspectives": 6,
         "min_review_angles": 2,
         "adaptive": True,
-        **(project_config.get("planning_policy") or {}),
+        **planning_cfg,
     }
-    prompt_overrides = project_config.get("prompt_overrides") or {}
-    model_policy = project_config.get("model_policy") or {}
     max_iteration_budget = _resolve_max_iterations(
         explicit_default=max_iterations,
         convergence_policy=convergence_policy,
         project_config=project_config,
     )
     active_config = {
+        "research_react": _as_dict(project_config.get("research_react")),
         "topic": topic,
         "constraints": constraints,
-        "query_guidance": project_config.get("query_guidance", ""),
-        "controller_guidance": project_config.get("controller_guidance", ""),
+        "scope_policy": scope_policy,
+        "query_guidance": str(project_config.get("query_guidance", "") or ""),
+        "controller_guidance": str(project_config.get("controller_guidance", "") or ""),
         "success_criteria": success_criteria,
         "convergence_policy": convergence_policy,
         "planning_policy": planning_policy,
         "prompt_overrides": prompt_overrides,
-        "search": project_config.get("search", {}),
+        "search": search_cfg,
+        "source_policy": source_policy,
+        "output_policy": output_policy,
         "model_policy": {
-            "stage_requirements": model_policy.get("stage_requirements", {}),
-            "score_adjustments": model_policy.get("score_adjustments", {}),
+            "stage_requirements": _as_dict(model_policy.get("stage_requirements")),
+            "score_adjustments": _as_dict(model_policy.get("score_adjustments")),
+            "write_report_max_concurrency": _safe_int(
+                model_policy.get("write_report_max_concurrency", 2), 2, minimum=1,
+            ),
+            **(
+                {
+                    "review_max_concurrency": _safe_int(
+                        model_policy["review_max_concurrency"], 2, minimum=1,
+                    )
+                }
+                if "review_max_concurrency" in model_policy
+                else {}
+            ),
+            **(
+                {
+                    "write_report_timeout_seconds": model_policy[
+                        "write_report_timeout_seconds"
+                    ]
+                }
+                if "write_report_timeout_seconds" in model_policy
+                else {}
+            ),
+            **(
+                {
+                    "review_worker_timeout_seconds": model_policy[
+                        "review_worker_timeout_seconds"
+                    ]
+                }
+                if "review_worker_timeout_seconds" in model_policy
+                else {}
+            ),
+            **(
+                {
+                    "report_augment_timeout_seconds": model_policy[
+                        "report_augment_timeout_seconds"
+                    ]
+                }
+                if "report_augment_timeout_seconds" in model_policy
+                else {}
+            ),
+            **(
+                {
+                    "report_augment_stage_timeout_seconds": model_policy[
+                        "report_augment_stage_timeout_seconds"
+                    ]
+                }
+                if "report_augment_stage_timeout_seconds" in model_policy
+                else {}
+            ),
             "selection_history": [],
         },
     }
@@ -375,18 +501,37 @@ def create_initial_workspace(
         "control": {
             "next_action": "plan_research",
             "last_action": "",
+            # Counts only recovery actions taken after the semantic iteration
+            # budget.  It is separate from ``decision_history`` so a compact
+            # or partially migrated snapshot cannot re-enter the same
+            # terminal retry forever.
+            "terminal_recovery_attempts": {},
+            "allow_degraded_final_plan": False,
             "decision_history": [],
-            "max_iterations": max_iteration_budget,
-            "coverage_threshold": float(success_criteria.get("coverage_threshold", coverage_threshold)),
+            "max_iterations": _safe_int(max_iteration_budget, 12, minimum=1),
+            "coverage_threshold": _safe_float(
+                success_criteria.get("coverage_threshold", coverage_threshold),
+                _safe_float(coverage_threshold, 70.0, minimum=0.0),
+                minimum=0.0,
+            ),
             "stop_reason": "",
             "budget": {
                 "search_rounds": 0,
-                "max_search_rounds": int(convergence_policy.get("max_search_rounds", 3)),
+                "max_search_rounds": _safe_int(
+                    convergence_policy.get("max_search_rounds", 3), 3, minimum=0,
+                ),
                 "draft_rounds": 0,
-                "max_draft_rounds": int(convergence_policy.get("max_draft_rounds", 3)),
+                "max_draft_rounds": _safe_int(
+                    convergence_policy.get("max_draft_rounds", 3), 3, minimum=0,
+                ),
                 "verification_batches": 0,
+                "verification_fingerprint": "",
                 "max_verification_batches": int(
-                    convergence_policy.get("max_verification_batches", 12)
+                    _safe_int(
+                        convergence_policy.get("max_verification_batches", 12),
+                        12,
+                        minimum=0,
+                    )
                 ),
             },
         },
@@ -408,16 +553,23 @@ def _resolve_max_iterations(
     convergence_policy: dict[str, Any],
     project_config: dict[str, Any],
 ) -> int:
-    configured = int(convergence_policy.get("max_iterations", explicit_default))
-    if "max_iterations" in (project_config.get("convergence_policy") or {}):
+    configured = _safe_int(
+        convergence_policy.get("max_iterations", explicit_default),
+        _safe_int(explicit_default, 12, minimum=1),
+        minimum=1,
+    )
+    project_convergence = _as_dict(project_config.get("convergence_policy"))
+    if "max_iterations" in project_convergence:
         return max(configured, _MIN_PROJECT_MAX_ITERATIONS)
     return configured
 
 
-def extract_evidence_ids(text: str) -> list[str]:
+def extract_evidence_ids(text: Any) -> list[str]:
     """Extract [E###] references without importing the heavier utils module."""
     import re
-    return sorted({f"E{m}" for m in re.findall(r"\[E(\d{3})\]", text or "")})
+    if not isinstance(text, str):
+        text = str(text or "")
+    return sorted({f"E{m}" for m in re.findall(r"\[E(\d{3})\]", text)})
 
 
 def artifact_id(kind: str, name: str, iteration: int) -> str:

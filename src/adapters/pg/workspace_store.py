@@ -6,28 +6,21 @@ import json
 import uuid
 from typing import Any
 
-from src.cot import contains_private_cot, scrub_private_cot
+from src.cot import contains_private_cot
 from src.evidence_highlight import scrub_highlight_tags
 from src.utils import json_safe
 from src.workspace.blackboard import DEFAULT_SESSION_MAX_READS, DEFAULT_SESSION_MAX_WRITES
 from src.workspace.reducer import apply_workspace_patch
+from src.workspace.store_common import (
+    FINAL_SESSION_STATUSES as _FINAL_SESSION_STATUSES,
+    decode_session_memory as _decode_session_memory,
+    memory_after_patch as _memory_after_patch,
+    merge_patch_update as _merge_patch_update,
+    merge_session_memory as _merge_session_memory,
+    normalize_session_memory as _normalize_session_memory,
+    snapshot_for_storage,
+)
 from src.workspace.state import PatchResult, WorkspacePatch, WorkspaceState
-
-_FINAL_SESSION_STATUSES = {"completed", "failed", "cancelled"}
-_SESSION_MEMORY_KEYS = {
-    "current_goal",
-    "observations",
-    "decisions",
-    "changes_made",
-    "open_questions",
-    "next_intent",
-}
-
-
-def _scrub_workspace_value(value: Any) -> tuple[Any, list[str]]:
-    clean, warnings = scrub_private_cot(value)
-    clean, highlight_warnings = scrub_highlight_tags(clean)
-    return clean, [*warnings, *highlight_warnings]
 
 
 class PgWorkspaceStore:
@@ -42,8 +35,7 @@ class PgWorkspaceStore:
         workspace: WorkspaceState,
     ) -> None:
         owner = user_id or self.user_id
-        snapshot, _warnings = _scrub_workspace_value(dict(workspace))
-        snapshot = json_safe(snapshot)
+        snapshot = snapshot_for_storage(workspace)
         snapshot["version"] = int(snapshot.get("version", 0) or 0)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -82,6 +74,38 @@ class PgWorkspaceStore:
                     snapshot.get("run", {}).get("status", "initialized"),
                 )
 
+    async def resume_run(self, run_id: str, user_id: str, workspace: WorkspaceState) -> int:
+        owner = user_id or self.user_id
+        snapshot = snapshot_for_storage(workspace)
+        snapshot["version"] = int(snapshot.get("version", 0) or 0)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO workspace_runs (run_id, user_id, version, snapshot, status)
+                    VALUES ($1, $2::uuid, $3, $4::jsonb, $5)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        version = GREATEST(workspace_runs.version, EXCLUDED.version) + 1,
+                        snapshot = jsonb_set(EXCLUDED.snapshot, '{version}',
+                            to_jsonb(GREATEST(workspace_runs.version, EXCLUDED.version) + 1)),
+                        status = EXCLUDED.status, updated_at = now()
+                    WHERE workspace_runs.user_id = EXCLUDED.user_id
+                    RETURNING version
+                    """,
+                    run_id, owner, snapshot["version"], json.dumps(snapshot, ensure_ascii=False),
+                    snapshot.get("run", {}).get("status", "running"),
+                )
+                if row is None:
+                    raise PermissionError("Workspace run belongs to another user")
+                await conn.execute(
+                    """
+                    UPDATE workspace_sessions SET status = 'cancelled', ended_at = now(), updated_at = now()
+                    WHERE run_id = $1 AND user_id = $2::uuid AND status = 'active'
+                    """,
+                    run_id, owner,
+                )
+        return int(row["version"])
+
     async def update_snapshot(
         self,
         run_id: str,
@@ -89,8 +113,7 @@ class PgWorkspaceStore:
         *,
         status: str | None = None,
     ) -> None:
-        snapshot, _warnings = _scrub_workspace_value(dict(workspace))
-        snapshot = json_safe(snapshot)
+        snapshot = snapshot_for_storage(workspace)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
@@ -380,6 +403,19 @@ class PgWorkspaceStore:
                 op="private_cot",
             )
         patch, _highlight_warnings = scrub_highlight_tags(patch)
+        # Match resume_run's lock order when both the run and session are involved.
+        row = await conn.fetchrow(
+            """
+            SELECT user_id, version, snapshot
+            FROM workspace_runs
+            WHERE run_id = $1 AND user_id = $2::uuid
+            FOR UPDATE
+            """,
+            run_id,
+            self.user_id,
+        )
+        if row is None:
+            raise KeyError(f"workspace run not found: {run_id}")
         if session_id:
             session = await self._load_active_session(conn, run_id, session_id)
             if int(session.get("write_count", 0) or 0) >= int(session.get("max_writes", DEFAULT_SESSION_MAX_WRITES) or DEFAULT_SESSION_MAX_WRITES):
@@ -406,18 +442,6 @@ class PgWorkspaceStore:
             if lock_error:
                 return _rejected_patch_result(patch, run_id, lock_error)
 
-        row = await conn.fetchrow(
-            """
-            SELECT user_id, version, snapshot
-            FROM workspace_runs
-            WHERE run_id = $1 AND user_id = $2::uuid
-            FOR UPDATE
-            """,
-            run_id,
-            self.user_id,
-        )
-        if row is None:
-            raise KeyError(f"workspace run not found: {run_id}")
         version = int(row["version"])
         if expected_version is not None and expected_version != version:
             return _rejected_patch_result(
@@ -611,19 +635,6 @@ class PgWorkspaceStore:
         ]
 
 
-def _merge_patch_update(
-    workspace: WorkspaceState,
-    update: dict[str, Any],
-) -> WorkspaceState:
-    merged: WorkspaceState = {**workspace, **update}  # type: ignore[assignment]
-    if "patch_history" in update:
-        merged["patch_history"] = [
-            *(workspace.get("patch_history", []) or []),
-            *(update.get("patch_history", []) or []),
-        ]
-    return merged
-
-
 def _session_from_row(row: Any | None) -> dict[str, Any]:
     if row is None:
         raise KeyError("workspace session not found")
@@ -646,106 +657,6 @@ def _session_from_row(row: Any | None) -> dict[str, Any]:
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else "",
         "ended_at": row["ended_at"].isoformat() if row["ended_at"] else "",
     }
-
-
-def _decode_session_memory(raw: Any, *, task_brief: str = "") -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return _normalize_session_memory(raw, task_brief=task_brief)
-    try:
-        parsed = json.loads(raw or "{}")
-    except Exception:
-        parsed = {}
-    return _normalize_session_memory(parsed if isinstance(parsed, dict) else {}, task_brief=task_brief)
-
-
-def _normalize_session_memory(
-    memory: dict[str, Any] | None,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = dict(memory or {})
-    normalized = {
-        "current_goal": str(memory.get("current_goal") or task_brief or ""),
-        "observations": _string_list(memory.get("observations")),
-        "decisions": _string_list(memory.get("decisions")),
-        "changes_made": _string_list(memory.get("changes_made")),
-        "open_questions": _string_list(memory.get("open_questions")),
-        "next_intent": str(memory.get("next_intent") or ""),
-    }
-    for key, value in memory.items():
-        if key not in normalized:
-            normalized[key] = value
-    return normalized
-
-
-def _merge_session_memory(
-    current: dict[str, Any] | None,
-    update: dict[str, Any] | None,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = _normalize_session_memory(current, task_brief=task_brief)
-    update = dict(update or {})
-    for key in ("current_goal", "next_intent"):
-        if key in update and update[key] is not None:
-            memory[key] = str(update[key])
-    for key in ("observations", "decisions", "changes_made", "open_questions"):
-        if key in update:
-            memory[key] = _append_unique(memory.get(key, []), _string_list(update[key]))[-20:]
-    for key, value in update.items():
-        if key not in _SESSION_MEMORY_KEYS:
-            memory[key] = value
-    return memory
-
-
-def _memory_after_patch(
-    current: dict[str, Any] | None,
-    patch: WorkspacePatch,
-    result: PatchResult,
-    *,
-    task_brief: str = "",
-) -> dict[str, Any]:
-    memory = _merge_session_memory(
-        current,
-        patch.get("session_update") if isinstance(patch.get("session_update"), dict) else {},
-        task_brief=task_brief,
-    )
-    if result.get("applied_ops"):
-        summary = (
-            f"{patch.get('patch_id', '') or 'patch'} applied "
-            f"{len(result.get('applied_ops', []) or [])} ops"
-        )
-        memory["changes_made"] = _append_unique(memory.get("changes_made", []), [summary])[-20:]
-    if result.get("rejected_ops"):
-        memory["open_questions"] = _append_unique(
-            memory.get("open_questions", []),
-            [
-                str(item.get("reason") or item)
-                for item in result.get("rejected_ops", []) or []
-                if isinstance(item, dict)
-            ],
-        )[-20:]
-    if not memory.get("next_intent"):
-        memory["next_intent"] = "Read the latest workspace state and continue from the last committed change."
-    return memory
-
-
-def _string_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value] if value else []
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item)]
-    return [str(value)]
-
-
-def _append_unique(existing: Any, new_items: list[str]) -> list[str]:
-    items = _string_list(existing)
-    for item in new_items:
-        if item and item not in items:
-            items.append(item)
-    return items
 
 
 def _session_sequence_error(

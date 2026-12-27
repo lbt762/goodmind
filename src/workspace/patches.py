@@ -23,6 +23,8 @@ def build_review_patch(
     angle: str,
     text: str,
     iteration: int,
+    degraded: bool = False,
+    failure_reason: str = "",
 ) -> WorkspacePatch:
     text, _warnings = scrub_highlight_tags(str(text or ""))
     aid = artifact_id("review", angle, iteration)
@@ -63,6 +65,34 @@ def build_review_patch(
                 "priority": 3,
                 "rationale": text[:300],
                 "depends_on": [],
+            },
+        })
+
+    if degraded:
+        # A deterministic review keeps the graph moving during a provider
+        # outage, but it must remain visible as a blocker so an unpublished
+        # candidate cannot be mistaken for a fully reviewed result.
+        degraded_target = target_section_id or sid
+        degraded_id = issue_id("review_generation_failed", str(degraded_target))
+        issue_ops.append({
+            "op": "create_issue",
+            "value": {
+                "id": degraded_id,
+                "type": "review_generation_failed",
+                "severity": "blocker",
+                "target_type": "section",
+                "target_id": degraded_target,
+                "status": "open",
+                "rationale": (
+                    f"Review angle '{angle}' used a deterministic fallback because "
+                    f"the configured provider was unavailable. {failure_reason[:400]}"
+                )[:700],
+                "created_by": f"review:{angle}",
+                "metadata": {
+                    "review_artifact_id": aid,
+                    "angle": angle,
+                    "failure_reason": failure_reason[:500],
+                },
             },
         })
 
@@ -111,6 +141,7 @@ def build_verification_patch(
     text: str,
     iteration: int,
     metadata: dict[str, Any] | None = None,
+    infer_issues_from_text: bool = True,
 ) -> WorkspacePatch:
     text, _warnings = scrub_highlight_tags(str(text or ""))
     aid = artifact_id("verification", "verification_report", iteration)
@@ -147,7 +178,7 @@ def build_verification_patch(
         ),
     ]
     target_section_id = _latest_draft_section_id(workspace)
-    if target_section_id:
+    if target_section_id and infer_issues_from_text:
         for issue_type, severity in _verification_issue_types(text):
             iid = issue_id(issue_type, target_section_id)
             ops.append({
@@ -591,7 +622,7 @@ def _verification_issue_types(text: str) -> list[tuple[str, str]]:
         or "\u90e8\u5206" in text
         or "\u8584\u5f31" in text
     ):
-        issues.append(("verification_partial_support", "warning"))
+        issues.append(("verification_partial_support", "blocker"))
     return issues
 
 
@@ -602,7 +633,7 @@ def _structured_verification_issue(verdict: dict[str, Any]) -> tuple[str, str]:
     if label in {"UNVERIFIED", "NEEDS_EXTERNAL_CHECK"}:
         return "verification_unverified_claim", "blocker"
     if label == "PARTIAL":
-        return "verification_partial_support", "warning"
+        return "verification_partial_support", "blocker"
     return "", ""
 
 

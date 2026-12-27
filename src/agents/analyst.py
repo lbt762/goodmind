@@ -15,16 +15,22 @@ from langchain_core.runnables import RunnableConfig
 
 
 from src.agents.providers import get_registry
-from src.context import check_budget, trim_evidence_table
+from src.context import fit_reports_and_evidence
 from src.cot import ainvoke_with_private_cot
 from src.project import get_prompt, get_role_config
+from src.security import sanitize_error
 from src.utils import (
+    EmptyLLMResponseError,
     build_all_reports_text,
     build_messages,
     extract_evidence_ids,
     extract_text_from_response,
     format_evidence_table,
     is_provider_fallback_error,
+    sanitize_reader_facing_text,
+    await_with_hard_timeout,
+    stage_fallback_timeout_seconds,
+    _fallback_provider_limit,
 )
 
 _ASPECTS = None
@@ -64,10 +70,7 @@ async def deep_analysis_node(
 
     # Only trim evidence if total prompt approaches context limit
     analysis_provider = provider
-    budget = check_budget(all_reports + evidence_text, analysis_provider)
-    if not budget["ok"]:
-        max_ev_tokens = budget["limit"] - budget["tokens"] + budget["overflow"]
-        evidence_text = trim_evidence_table(evidence_text, max(1000, max_ev_tokens))
+    all_reports, evidence_text = fit_reports_and_evidence(state.get("reports", []), all_reports, evidence_text, analysis_provider)
 
     # Build interactions hint for cross-perspective synthesis
     interactions = state.get("interactions", [])
@@ -97,14 +100,31 @@ async def deep_analysis_node(
         prompt_text = build_workspace_prompt(workspace, "deep_analysis", variables)
     else:
         prompt_text = get_prompt("deep_analysis").format_map(variables)
-    messages = build_messages(cfg["system"], prompt_text)
+    messages = build_messages(
+        cfg["system"] + (
+            " Return only the reader-facing analysis. Omit planning notes, "
+            "progress updates, scratchpad headings, and statements about what "
+            "you are about to analyze or write."
+        ),
+        prompt_text,
+    )
 
     def _is_connection_error(e: Exception) -> bool:
         return is_provider_fallback_error(e)
 
     async def _invoke_with_retry():
+        async def _run_chain():
+            return await _invoke_with_retry_unbounded()
+
+        return await await_with_hard_timeout(
+            _run_chain(),
+            stage_fallback_timeout_seconds("deep_analysis"),
+            operation="deep_analysis provider fallback chain",
+        )
+
+    async def _invoke_with_retry_unbounded():
         # Phase 1: retry primary provider up to 3 times
-        last_err = None
+        last_err: Exception | None = None
         for attempt in range(3):
             try:
                 print(f"[INFO] deep_analysis: invoking {provider} (attempt {attempt + 1}/3)...", file=sys.stderr, flush=True)
@@ -129,7 +149,18 @@ async def deep_analysis_node(
 
         # Phase 2: primary exhausted, try fallbacks
         print(f"[WARN] deep_analysis: primary {provider} failed 3 times, trying fallbacks", file=sys.stderr, flush=True)
-        for fb_name, fb_llm in registry.get_fallback_chain("deep_analysis", exclude=provider):
+        attempted_fallbacks = 0
+        for fb_name, fb_llm in registry.get_fallback_chain(
+            "deep_analysis", exclude=provider
+        ):
+            if (
+                config.get("configurable", {}).get("disable_thinking")
+                and "thinking" in str(fb_name).lower()
+            ):
+                continue
+            if attempted_fallbacks >= _fallback_provider_limit():
+                break
+            attempted_fallbacks += 1
             try:
                 print(f"[INFO] deep_analysis: trying {fb_name}", file=sys.stderr, flush=True)
                 return await ainvoke_with_private_cot(
@@ -142,11 +173,59 @@ async def deep_analysis_node(
                 )
             except Exception:
                 continue
-        raise last_err
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError("No provider was available for deep_analysis")
 
-    resp = await _invoke_with_retry()
-    print(f"[INFO] deep_analysis: extracting text...", file=sys.stderr, flush=True)
-    text = extract_text_from_response(resp.content)
+    logger = config.get("configurable", {}).get("logger")
+    degraded_reason = ""
+    try:
+        resp = await _invoke_with_retry()
+        print(f"[INFO] deep_analysis: extracting text...", file=sys.stderr, flush=True)
+        raw_text = extract_text_from_response(resp.content)
+        text, filter_info = sanitize_reader_facing_text(raw_text)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # Provider protocol/shape errors are just as recoverable as transport
+        # errors here: preserve the collected reports with a deterministic,
+        # explicitly degraded synthesis and let quality gates decide whether
+        # the run can converge.
+        # A provider outage must not discard the reports already collected.
+        # Build a conservative synthesis from those reports and mark it as a
+        # degraded pass in the event log; downstream draft/verification gates
+        # can still decide whether the evidence is sufficient.
+        degraded_reason = f"{type(exc).__name__}: {sanitize_error(exc)}"
+        text = _deterministic_analysis_fallback(state, all_reports, evidence_table, degraded_reason)
+        filter_info = {}
+        if logger and hasattr(logger, "log_event"):
+            try:
+                logger.log_event(
+                    "deep_analysis_fallback",
+                    "warning",
+                    provider=provider,
+                    error=degraded_reason[:500],
+                    content_length=len(text),
+                )
+            except Exception:
+                pass
+
+    logger = config.get("configurable", {}).get("logger")
+    if filter_info.get("removed_blocks") and logger and hasattr(logger, "log_event"):
+        logger.log_event(
+            "reader_output_filter",
+            "warning",
+            stage_name="deep_analysis",
+            provider=provider,
+            removed_blocks=filter_info["removed_blocks"],
+            removed_chars=filter_info["removed_chars"],
+        )
+    if not text.strip():
+        raise EmptyLLMResponseError(
+            "deep_analysis",
+            provider,
+            "no reader-facing analysis remained after filtering process narration",
+        )
     print(f"[INFO] deep_analysis: extracted {len(text)} chars", file=sys.stderr, flush=True)
 
     ledger = _build_insight_ledger(state, text)
@@ -155,6 +234,50 @@ async def deep_analysis_node(
         "insight_ledger": ledger,
         "interaction_brief": _build_interaction_brief(state, ledger, text),
     }
+
+
+def _deterministic_analysis_fallback(
+    state: dict[str, Any],
+    all_reports: str,
+    evidence_table: list[dict[str, Any]],
+    reason: str,
+) -> str:
+    """Produce a useful, explicitly conservative analysis without an LLM."""
+    topic = str(state.get("topic") or "the research topic").strip()
+    reports = [
+        item for item in state.get("reports", []) or []
+        if isinstance(item, dict) and str(item.get("text") or "").strip()
+    ]
+    findings: list[str] = []
+    for report in reports[:12]:
+        name = str(report.get("perspective") or "Perspective")
+        body = " ".join(str(report.get("text") or "").split())
+        if body:
+            findings.append(f"- {name}: {body[:900]}")
+    eids = sorted({
+        str(item.get("eid"))
+        for item in evidence_table
+        if isinstance(item, dict) and item.get("eid")
+    })
+    evidence_note = (
+        ", ".join(eids[:30]) if eids
+        else "no verified evidence IDs were available"
+    )
+    reason_note = reason[:300] if reason else "provider did not return a usable response"
+    return (
+        f"## Conservative cross-perspective synthesis\n\n"
+        f"This analysis addresses {topic} using the reports already collected. "
+        f"The model-backed synthesis was unavailable ({reason_note}); the following "
+        "is a deterministic collation, not an independent factual finding.\n\n"
+        "## Report findings\n\n"
+        + ("\n".join(findings) if findings else "- No non-empty perspective reports were available.")
+        + "\n\n## Convergences, conflicts, and gaps\n\n"
+        "Treat repeated statements across reports as hypotheses until they are "
+        "checked against the evidence table. Resolve disagreements explicitly, "
+        "separate engineering proposals from factual claims, and avoid adding "
+        "numbers or references that are not present in the source material.\n\n"
+        f"Evidence IDs available for checking: {evidence_note}."
+    )
 
 
 def _build_insight_ledger(

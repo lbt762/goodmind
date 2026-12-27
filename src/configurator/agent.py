@@ -64,6 +64,10 @@ async def _propose_patches(
         "You are GoodMind's runtime configurator. The workspace is not yet "
         "converged. Propose small JSON config patches that improve the next "
         "iteration. Do not rewrite the whole config.\n\n"
+        "The declared research scope is immutable. Never broaden it, remove its "
+        "domain guard, or add generic benchmark searches. Any query_guidance or "
+        "search patch must remain directly relevant to that primary domain; if "
+        "evidence is sparse, report the gap instead of widening the topic.\n\n"
         "Allowed targets: prompt_overrides, query_guidance, controller_guidance, "
         "search, model_policy, success_criteria.\n"
         "Allowed operations: set, append, merge, increase, decrease.\n\n"
@@ -104,29 +108,34 @@ def _should_skip_llm(state: WorkspaceState) -> bool:
 def _fallback_patches(state: WorkspaceState) -> list[ConfigPatch]:
     flat = node_input_state(state)
     quality = state.get("quality", {})
+    scope_policy = flat.get("scope_policy", {})
+    scope_policy = scope_policy if isinstance(scope_policy, dict) else {}
+    scope_label = str(scope_policy.get("label") or "the declared research domain")
+    scope_context = str(scope_policy.get("query_context") or "").strip()
+    scoped_topic = " ".join(part for part in (scope_context, str(flat.get("topic") or "")) if part).strip()
+    scoped_topic = scoped_topic or str(flat.get("topic") or "Research topic")
     patches: list[ConfigPatch] = []
 
     if quality.get("total_evidence", 0) < 3:
-        topic = flat.get("topic", "")
         patches.append({
-            "reason": "Evidence is below the minimum threshold; broaden and sharpen search guidance.",
+            "reason": f"Evidence is below the minimum threshold; sharpen searches within {scope_label}.",
             "target": "query_guidance",
             "operation": "append",
             "path": "",
-            "value": f"\nAdditional search focus: recent surveys, benchmarks, datasets, and implementation reports for {topic}.",
-            "expected_effect": "Next query generation should produce more concrete searches.",
+            "value": f"\nAdditional search focus (stay within {scope_label}): {scoped_topic}; prioritize directly relevant surveys, datasets, and implementation reports.",
+            "expected_effect": "Next query generation should produce more concrete in-scope searches.",
         })
         patches.append({
-            "reason": "Search evidence is insufficient; add enrichment query templates.",
+            "reason": f"Search evidence is insufficient; add enrichment queries within {scope_label}.",
             "target": "search",
             "operation": "append",
             "path": "enrichment_queries",
             "value": [
-                f"{topic} benchmark evaluation dataset",
-                f"{topic} survey systematic review",
-                f"{topic} implementation case study",
+                f"{scoped_topic} benchmark evaluation dataset",
+                f"{scoped_topic} survey systematic review",
+                f"{scoped_topic} implementation case study",
             ],
-            "expected_effect": "Next search round should include broader source classes.",
+            "expected_effect": "Next search round should include more in-scope source classes.",
         })
 
     if quality.get("thin_reports"):

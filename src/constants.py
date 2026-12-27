@@ -27,8 +27,12 @@ MAX_RECENT_RUNS = 52
 # ---------------------------------------------------------------------------
 # Search and retrieval
 # ---------------------------------------------------------------------------
-RAG_TEXT_TRUNCATE_CHARS = 512
 IVFFLAT_LISTS = 100  # pgvector index parameter
+SEARCH_ADAPTER_TIMEOUT_SECONDS = 30.0
+SEARCH_MAX_CONCURRENT = 8
+SEED_SEARCH_MAX_CONCURRENT = 4
+FOUNDATION_QUERY_MAX_COUNT = 12
+DDGS_SEARCH_TIMEOUT_SECONDS = 12.0
 
 # ---------------------------------------------------------------------------
 # URL verification
@@ -36,6 +40,8 @@ IVFFLAT_LISTS = 100  # pgvector index parameter
 URL_VERIFY_TIMEOUT_SECONDS = 8
 URL_VERIFY_MAX_CONCURRENT = 20
 URL_VERIFY_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024  # 5MB
+URL_VERIFY_MAX_EXTRACT_CHARS = 8000
+URL_VERIFY_MIN_EXTRACT_CHARS = 100
 
 # ---------------------------------------------------------------------------
 # Evidence and citation
@@ -52,6 +58,27 @@ KEYWORD_RELEVANCE_MEDIUM_THRESHOLD = 0.15
 # Model and embedding
 # ---------------------------------------------------------------------------
 RAG_SUMMARIZE_MIN_LENGTH = 500
-RAG_MAX_CONCURRENT = 20
+RAG_MAX_CONCURRENT = 4
+LLM_CALL_HARD_TIMEOUT_SECONDS = 180.0
+PRIVATE_COT_HARD_TIMEOUT_SECONDS = 30.0
+RAG_LLM_HARD_TIMEOUT_SECONDS = 120.0
+REPORT_WORKER_HARD_TIMEOUT_SECONDS = 180.0
+# Report augmentation is an optional quality pass.  It must never be able to
+# consume the whole report-writing graph turn when a provider streams forever
+# or its fallback chain is unavailable.  The stage may be overridden through
+# ``REPORT_AUGMENT_TIMEOUT_SECONDS``/``REPORT_AUGMENT_STAGE_TIMEOUT_SECONDS``
+# but remains bounded by the corresponding ``MULTAGENT_MAX_*`` settings.
+REPORT_AUGMENT_HARD_TIMEOUT_SECONDS = 60.0
+REPORT_AUGMENT_STAGE_HARD_TIMEOUT_SECONDS = 120.0
+# Review fan-out workers must finish before the composite review node's own
+# deadline, otherwise cancellation of the composite node can discard every
+# worker result and leave the controller retrying review forever.
+REVIEW_WORKER_HARD_TIMEOUT_SECONDS = 90.0
+# Non-LLM boundaries keep a stalled adapter, database, or graph node from
+# holding the CLI forever while still allowing ordinary long-form stages time
+# to finish.  Environment variables in ``main.py`` may lower these values.
+WORKSPACE_SETUP_HARD_TIMEOUT_SECONDS = 45.0
+WORKSPACE_PERSIST_HARD_TIMEOUT_SECONDS = 15.0
+WORKSPACE_STEP_HARD_TIMEOUT_SECONDS = 300.0
+EXPERIENCE_HARD_TIMEOUT_SECONDS = 15.0
 EMBEDDING_MODEL = "BAAI/bge-m3"
-RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
