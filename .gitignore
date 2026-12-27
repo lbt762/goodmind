@@ -61,6 +61,20 @@ skills-lock.json
 
 # Private papers, protocols & editor backups
 *.pdf
+*.drawio
 *.drawio.bkp
 .$*.bkp
 ROUTEAUDIT_FINAL_PROTOCOL*.md
+
+# Local test outputs, internal audit logs & helper configs
+dag/
+CLAUDE.md
+scripts/run_test.bat
+docs/FAKE_LOGIC_FIXES.md
+docs/CODE_QUALITY_AUDIT.md
+docs/CONCURRENCY_AUDIT.md
+docs/FINAL_AUDIT_REPORT.md
+docs/ROBUSTNESS_FIXES.md
+docs/SECURITY_AUDIT.md
+tests/fixtures/routeaudit_rag_qrels.json
+tests/benchmark_rag.py
